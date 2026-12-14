@@ -153,24 +153,24 @@ void cleanFlags(pin_t pin)
 	{
 	case PA:
 			// Limpiar flags pendientes antes de habilitar NVIC
-			PORTA->ISFR |= (1 << number);
+			PORTA->ISFR = (1 << number);
 			break;
 	case PB:
 			// Limpiar flags pendientes antes de habilitar NVIC
-		    PORTB->ISFR |= (1 << number);
+		    PORTB->ISFR = (1 << number);
 		    break;
 	default:
 	case PC:
 			// Limpiar flags pendientes antes de habilitar NVIC
-		    PORTC->ISFR |= (1 << number);
+		    PORTC->ISFR = (1 << number);
 		    break;
 	case PD:
 			// Limpiar flags pendientes antes de habilitar NVIC
-		    PORTD->ISFR |= (1 << number);
+		    PORTD->ISFR = (1 << number);
 		    break;
 	case PE:
 			// Limpiar flags pendientes antes de habilitar NVIC
-		    PORTE->ISFR |= (1 << number);
+		    PORTE->ISFR = (1 << number);
 		    break;
 
 	}

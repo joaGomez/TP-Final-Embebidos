@@ -84,6 +84,11 @@ void App_NotifyInputFromISR(void) {
     OSTaskSemPost(&TaskInputsTCB, OS_OPT_POST_NONE, &err);
 }
 
+uint32_t App_GetTicks(void) {
+    OS_ERR err;
+    return (uint32_t)OSTimeGet(&err);
+}
+
 /*******************************************************************************
  * PRIVATE FUNCTION DEFINITIONS
  ******************************************************************************/
@@ -114,20 +119,36 @@ static void Task_Inputs(void *p_arg) {
         if (err == OS_ERR_NONE) {
             bool any_input_ready = false;
 
-            /* 2. Aquí consultarás a los drivers (card.c y wheel.c) fuera del Mutex.
-             *    Luego tomas AppDataMutex únicamente para volcar el resultado en g_app:
-             *
-             *    App_LockData(&err);
-             *    if (card_ok) {
-             *        g_app.card_id       = id_leido;
-             *        g_app.new_card_flag = true;
-             *        any_input_ready     = true;
-             *    }
-             *    if (wheel_delta != 0) {
-             *        g_app.encoder_delta += wheel_delta;
-             *        any_input_ready      = true;
-             *    }
-             *    App_UnlockData(&err);
+            /* -------------------------------------------------------------
+             * LECTOR DE TARJETA MAGNÉTICA (card.c)
+             * ------------------------------------------------------------- */
+            if (cardAvailable()) {
+                char     card_str[8];
+                uint32_t id_num;
+
+                /* Decodificación pesada (paridad + LRC) fuera del Mutex */
+                processCardData();
+                id_num = cardRead(card_str);
+
+                /* Sección crítica ultracorta: volcar en g_app bajo Mutex */
+                App_LockData(&err);
+                if (id_num != 0u) {
+                    g_app.card_id         = id_num;
+                    g_app.card_read_error = false;
+                } else {
+                    /* calculateIdNumber() devuelve 0 si falló paridad/LRC o caracter inválido */
+                    g_app.card_read_error = true;
+                }
+                g_app.new_card_flag = true;
+                App_UnlockData(&err);
+
+                any_input_ready = true;
+            }
+
+            /* -------------------------------------------------------------
+             * ENCODER ROTATIVO (wheel.c)
+             * -------------------------------------------------------------
+             * if (wheelAvailable()) { ... }
              */
 
             /* 3. Si se cargó algún dato nuevo en g_app, despertar a Task_AccessCtrl */
@@ -316,8 +337,9 @@ void App_Init(void) {
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-    /* TODO: Inicializar los drivers (card, wheel, display) 
-    pasando App_NotifyInputFromISR como callback */
+    /* TODO: Inicializar los drivers (wheel, display) */
+
+    cardInit(App_NotifyInputFromISR, App_GetTicks);
 }
 
 

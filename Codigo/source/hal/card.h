@@ -1,21 +1,26 @@
 #ifndef _CARD_H_
 #define _CARD_H_
+
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Tiempo máximo permitido entre pulsos de reloj de una misma pasada (en ms / ticks) */
+#define CARD_TIMEOUT_MS    500u
 
-#define CARD_TIMEOUT_MS    50*50*50
+/* Callbacks inyectados desde App_Init() para mantener desacoplada la HAL */
+typedef void     (*card_ready_cb_t)(void);
+typedef uint32_t (*card_get_ticks_cb_t)(void);
 
-// Initializes the card reader driver
-bool cardInit(void);
+/* Inicializa el lector y registra los callbacks de notificación y tiempo */
+bool cardInit(card_ready_cb_t on_data_ready_cb, card_get_ticks_cb_t get_ticks_cb);
 
-// Returns if cardData is ready
+/* Devuelve true cuando hay una trama completa lista para decodificar */
 bool cardAvailable(void);
 
-// Calls processBuffer() to process all buffer data when app needs it
+/* Decodifica el buffer, verifica paridad/LRC y calcula el ID numérico */
 void processCardData(void);
 
-// Returns last card read
+/* Copia el string del ID y devuelve su valor numérico */
 uint32_t cardRead(char *pId);
 
 #endif // _CARD_H_

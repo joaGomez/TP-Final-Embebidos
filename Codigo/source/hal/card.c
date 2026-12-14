@@ -1,247 +1,198 @@
 #include "card.h"
 #include "hal/board.h"
-#include "leds.h"
-#include  "mcal/gpio.h"
+#include "mcal/gpio.h"
 #include "hardware.h"
 #include "hal/IRQN_Ports.h"
-#include "mcal/SysTick.h"
 #include <string.h>
 
-//#define DEBUG
-
-#define CARD_MAX      	   	 80
-#define CARD_MAX_CHARS    	 40
-#define SS 0b01011 // Start Sentinel ';' 
-#define ES 0b11111 // End Sentinel '?'    
-#define FS 0b01101 // Field Separator '=' 
-
-#ifdef DEBUG
-uint32_t debugCounter =0 ;
-char myString[500] = "";
-#endif // DEBUG
-
-
+#define CARD_MAX            80
+#define CARD_MAX_CHARS      40
+#define SS                  0b01011 // Start Sentinel ';'
+#define ES                  0b11111 // End Sentinel '?'
+#define FS                  0b01101 // Field Separator '='
 
 // Variables internas
-static volatile uint8_t bitBuffer[CARD_MAX];
+static volatile uint8_t     bitBuffer[CARD_MAX];
+static volatile int32_t     bitCount        = 0;
+static volatile uint32_t    lastBitTime     = 0;
+static volatile bool        receiving       = false;
+static volatile bool        cardIsReadyFlag = false;
+static volatile bool        firstSSBit      = false;
+static bool                 flagES          = false;
+static uint32_t             ESIdx           = 0;
 
-static volatile int32_t bitCount = 0;
-volatile bool cardDataReady = false;            // True cuando se terminar de recibir los bits -> Activa el procesamiento processBuffer()
-volatile uint32_t lastBitTime = 0;              // Dato para determinar timeout en la recepcion de los datos de una tarjeta
-volatile uint32_t timeoutCounter = 0;                    // Suma cada vez que entra al pisr. Compara con lastBitTime
-static volatile bool receiving = false;         // True cuando detecta el flanco de enable de la tarjeta
-volatile static bool cardIsReadyFlag = false;
-char id[8];
-static uint32_t lastCard = 0;
-volatile static bool firstSSBit = 0;
-static bool flagES = false;
-static uint32_t ESIdx = 0;
+static char                 id[8];
+static uint32_t             lastCard        = 0;
+
+/* Callbacks inyectados desde App_Init() */
+static card_ready_cb_t      onCardReadyCb   = NULL;
+static card_get_ticks_cb_t  getTicksCb      = NULL;
 
 // LOCAL FUNCTIONS
-static void processIdData(void);
-static void checkTimeout(void);
-static uint8_t get_char_from_bits(uint8_t r);
-static uint8_t make_char(uint8_t value4bits);
-static void cleanBufferAndId(void);
+static void     processIdData(void);
+static uint8_t  get_char_from_bits(uint8_t r);
+static uint8_t  make_char(uint8_t value4bits);
+static void     cleanBufferAndId(void);
 static uint32_t calculateIdNumber(void);
+static void     resetCaptureState(uint8_t *pShiftReg, uint8_t *pShiftCount);
 
-// HANDLERS & CALLBACKS
-void timerForTimeout (void);
+// HANDLER DE INTERRUPCIÓN DEL PUERTO
 void cardHandler(void);
 
 // ==========================================================
 // INIT
 // ==========================================================
-
-// Inicializa los pines vinculados al lector de tarjetas
-// Devuelve true si inicializa correctamente
-bool cardInit(void)
+bool cardInit(card_ready_cb_t on_data_ready_cb, card_get_ticks_cb_t get_ticks_cb)
 {
-    if (!gpioInit(PIN_CARD_CLOCK)) {
+    onCardReadyCb = on_data_ready_cb;       // Callback para notificar a la app que hay una interrupción de Card 
+                                            // --> Activa el semáforo para el thread de Task_input
+
+    getTicksCb    = get_ticks_cb;           // Mide el tiempo transcurrido entre flancos mediante callback al reloj del RTOS 
+                                            // y reinicia la trama si supera CARD_TIMEOUT_MS
+
+    if (!gpioInit(PIN_CARD_CLOCK) ||
+        !gpioInit(PIN_CARD_DATA)  ||
+        !gpioInit(PIN_ENABLE_DATA)) {
         return false;
     }
-    if (!gpioInit(PIN_CARD_DATA)) {
-        return false;
-    }
-    if (!gpioInit(PIN_ENABLE_DATA)) {
-        return false;
-    }
-    
+
     gpioMode(PIN_CARD_CLOCK, INPUT);
     gpioMode(PIN_CARD_DATA, INPUT);
     gpioMode(PIN_ENABLE_DATA, INPUT);
-    
 
-    // Pull-up en las líneas que están idle en 1
     gpioPullUp(PIN_CARD_CLOCK);
     gpioPullUp(PIN_ENABLE_DATA);
-    gpioPullUp(PIN_CARD_DATA);   // opcional, depende del hardware, pero no molesta si la línea está open collector/open drain
+    gpioPullUp(PIN_CARD_DATA);
 
-    // Interrupciones por falling edge
-    fallingEdgeIRQC(PIN_CARD_CLOCK);   // PTC5
-    fallingEdgeIRQC(PIN_ENABLE_DATA);  // PTC1
+    fallingEdgeIRQC(PIN_CARD_CLOCK);
+    fallingEdgeIRQC(PIN_ENABLE_DATA);
 
-    // Habilitar interrupción del puerto C
     cleanFlags(PIN_CARD_CLOCK);
     cleanFlags(PIN_ENABLE_DATA);
     init_nvic(PC);
     setCallbacks(PC, cardHandler, 0);
 
-    // Habilito interrupción periodica para el timeout
-    pisr_register(timerForTimeout, 10);
-
     return true;
 }
 
+static void resetCaptureState(uint8_t *pShiftReg, uint8_t *pShiftCount)
+{
+    receiving   = false;
+    bitCount    = 0;
+    firstSSBit  = false;
+    flagES      = false;
+    ESIdx       = 0;
+    lastBitTime = 0;
 
-
-// ==========================================================
-// HANDLER & CALLBACKS
-// ==========================================================
-
-// Aumenta su valor a medida que entra el systick. Sirve de referencia para veificar si se pasa un tiempo límite de espera
-void timerForTimeout (void) {
-	//toggleInterruptFlag();
-    timeoutCounter++;
-
-    if(receiving) {
-		checkTimeout();
-    }
-    //toggleInterruptFlag();
+    if (pShiftReg != NULL)   { *pShiftReg   = 0; }
+    if (pShiftCount != NULL) { *pShiftCount = 0; }
 }
 
-// Handler para las interrupciones de la tarjeta
+// ================================================================
+// HANDLER DE INTERRUPCIÓN (Ejecutado dentro de PORTC_IRQHandler)
+// ================================================================
 void cardHandler(void)
 {
-	//toggleInterruptFlag();
+    static uint8_t shiftReg   = 0;
+    static uint8_t shiftCount = 0;
+
     uint32_t flags = PORTC->ISFR;
+    uint32_t now   = (getTicksCb != NULL) ? getTicksCb() : 0u;
 
-    // ============================
-    // CARD ENABLE
-    // ============================
-    if (flags & (1 << 0))
+    // 1. CARD ENABLE (Flanco de inicio de pasada)
+    if (flags & (1u << 0))
     {
-
         cleanFlags(PIN_ENABLE_DATA);
 
-        receiving       = true;
-        firstSSBit      = false;
-        flagES          = false;
-        ESIdx           = 0;
+        if (cardIsReadyFlag) {
+            return; // No pisar bitBuffer mientras Task_Inputs lo está decodificando
+        }
 
-        bitCount        = 0;
-        lastBitTime     = 0;
-        timeoutCounter  = 0;
-
+        resetCaptureState(&shiftReg, &shiftCount);
         cleanBufferAndId();
 
+        receiving   = true;
+        lastBitTime = now;
         return;
     }
 
-    // ============================
-    // CARD CLOCK
-    // ============================
-    if (flags & (1 << 5))
+    // 2. CARD CLOCK (Cada bit leído de la banda magnética)
+    if (flags & (1u << 5))
     {
         cleanFlags(PIN_CARD_CLOCK);
 
-        if (!receiving)
+        if (!receiving) {
             return;
+        }
 
-        lastBitTime = timeoutCounter;
+        // Verificar si venció el tiempo máximo entre bits consecutivos
+        if ((getTicksCb != NULL) && ((now - lastBitTime) > CARD_TIMEOUT_MS)) {
+            resetCaptureState(&shiftReg, &shiftCount);
+            cleanBufferAndId();
+            return;
+        }
 
+        lastBitTime = now;
         bool bit = !gpioRead(PIN_CARD_DATA);
 
-        // ============================================================
-        // SHIFT REGISTER para sincronización (5 bits)
-        // ============================================================
-        static uint8_t shiftReg = 0;
-        static uint8_t shiftCount = 0;
-
-        shiftReg = (shiftReg >> 1) | (bit << 4);  // LSB first
-        if (shiftCount < 5)
+        // Shift register de 5 bits para sincronización
+        shiftReg = (shiftReg >> 1) | (bit << 4);
+        if (shiftCount < 5) {
             shiftCount++;
+        }
 
-        // ============================================================
-        // BUSCAR START SENTINEL (SS) en cualquier alineación
-        // ============================================================
+        // Buscar Start Sentinel (SS)
         if (!firstSSBit)
         {
             if (shiftCount == 5 && shiftReg == SS)
             {
-                firstSSBit = true;
-
-                // Guardar SS como primer caracter
+                firstSSBit   = true;
                 bitBuffer[0] = shiftReg;
-
-                bitCount = 5;   // ya tengo 1 char completo
+                bitCount     = 5;
             }
             return;
         }
 
-        // ============================================================
-        // YA SINCRONIZADO → ARMAR CARACTERES DE 5 BITS
-        // ============================================================
+        // Armar caracteres de 5 bits
         uint8_t idx = bitCount / 5;
         uint8_t pos = bitCount % 5;
 
-        if (pos == 0)
+        if (pos == 0) {
             bitBuffer[idx] = 0;
+        }
 
         bitBuffer[idx] |= (bit << pos);
         bitCount++;
 
-        // ============================================================
-        // DETECTAR END SENTINEL (solo cuando el char está completo)
-        // ============================================================
+        // Detectar End Sentinel (ES)
         if (pos == 4 && bitBuffer[idx] == ES)
         {
             flagES = true;
-            ESIdx = idx;
+            ESIdx  = idx;
         }
 
-        // ============================================================
-        // ES + LRC
-        // ============================================================
+        // ES + LRC completados -> Trama lista
         if (flagES && idx > ESIdx + 1)
         {
-            receiving = false;
+            resetCaptureState(&shiftReg, &shiftCount);
             cardIsReadyFlag = true;
 
-            // Reset parcial
-            bitCount       = 0;
-            firstSSBit     = false;
-            flagES         = false;
-            shiftReg       = 0;
-            shiftCount     = 0;
-
-            lastBitTime    = 0;
-            timeoutCounter = 0;
-
+            // Despertar a Task_Inputs en el RTOS
+            if (onCardReadyCb != NULL) {
+                onCardReadyCb();
+            }
             return;
         }
 
-        // ============================================================
-        // PROTECCIÓN
-        // ============================================================
+        // Protección por desborde de trama
         if (bitCount > 200)
         {
-            receiving = false;
-            bitCount  = 0;
-            firstSSBit = false;
-            flagES     = false;
-
-            shiftReg   = 0;
-            shiftCount = 0;
-
+            resetCaptureState(&shiftReg, &shiftCount);
             cleanBufferAndId();
             return;
         }
     }
-    //toggleInterruptFlag();
 }
-
-
 
 // ==========================================================
 // PROCESAMIENTO
@@ -384,32 +335,6 @@ static uint32_t calculateIdNumber(void) {
     return value;
 }
 
-// ==========================================================
-// TIMEOUT
-// ==========================================================
-
-// Verifica si sucedio la condición de timeout
-static void checkTimeout(void)
-{
-    if (receiving)
-    {
-        if ((timeoutCounter - lastBitTime) > CARD_TIMEOUT_MS)
-        {
-            // Si supera el tiempo de timeout deja de leer los datos y limpia las variables
-
-            receiving 		= false;
-            cardIsReadyFlag = false;
-            bitCount       	= 0;
-            firstSSBit     	= false;
-            flagES         	= false;
-
-            lastBitTime    	= 0;
-            timeoutCounter 	= 0;
-
-            cleanBufferAndId();
-        }
-    }
-}
 
 
 // ==========================================================
@@ -429,14 +354,11 @@ void processCardData(void) {
 
 	if (cardIsReadyFlag)
     {
-
         processIdData();
 		cardIsReadyFlag = 0;
-		timeoutCounter = 0;
 		lastBitTime = 0;
 		bitCount = 0;
 		lastCard = calculateIdNumber();     // Actualiza lastCard con el valor de id de la tarjeta procesada
-
 	}
 }
 
