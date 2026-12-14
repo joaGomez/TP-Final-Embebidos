@@ -18,7 +18,7 @@
 #include "app/pass_input.h"
 #include "app/user.h"
 #include "app/utils.h"
-#include "app/app_events.h"
+#include "app/app_types.h"
 
 // FOR INIT
 #include "hal/board.h"
@@ -44,6 +44,9 @@
 #define TASK_ACCESS_STK_SIZE    512u    // 512 * 4 bytes = 2 KB (maneja lógica y usuarios)
 #define TASK_DISPLAY_STK_SIZE   256u    // 256 * 4 bytes = 1 KB
 
+/*******************************************************************************
+ * STATIC VARIABLES WITH FILE LEVEL SCOPE (TCBs, Stacks, g_app, Mutex y Semáforos)
+ ******************************************************************************/
 static OS_TCB   TaskInputsTCB;
 static CPU_STK  TaskInputsStk[TASK_INPUTS_STK_SIZE];
 
@@ -53,49 +56,51 @@ static CPU_STK  TaskAccessStk[TASK_ACCESS_STK_SIZE];
 static OS_TCB   TaskDisplayTCB;
 static CPU_STK  TaskDisplayStk[TASK_DISPLAY_STK_SIZE];
 
-typedef enum {
-    STATE_WAIT_CARD = 0u,   // Sistema en reposo esperando tarjeta magnética
-    STATE_ENTER_PIN,        // Tarjeta válida leída; usuario ingresando PIN con encoder
-    STATE_DOOR_OPEN,        // Acceso concedido; puerta abierta por unos segundos
-    STATE_ACCESS_DENIED     // Error de PIN o tarjeta no registrada
-} access_state_t;
+/* Estructura global compartida entre los 3 threads (como lo manejamos en el TP1) */
+static app_t    g_app;
 
-
-
-
+/* Objetos de sincronización y exclusión mutua del RTOS */
+static OS_MUTEX AppDataMutex;           // Protege acceso concurrente a g_app
+static OS_SEM   AccessWakeSem;          // Despierta Task_AccessCtrl ante nuevas entradas
+static OS_SEM   DisplayWakeSem;         // Despierta Task_Display ante cambios visuales
 
 /*******************************************************************************
  * FUNCTION PROTOTYPES FOR PRIVATE FUNCTIONS WITH FILE LEVEL SCOPE
  ******************************************************************************/
-
- /* Prototipos de los 3 Threads */
 static void Task_Inputs(void *p_arg);
 static void Task_AccessCtrl(void *p_arg);
 static void Task_Display(void *p_arg);
 
-/* Función segura para ser llamada desde las ISRs de tarjeta y encoder */
-void App_NotifyInputFromISR(void);
+static inline void App_LockData(OS_ERR *p_err);
+static inline void App_UnlockData(OS_ERR *p_err);
 
 /*******************************************************************************
- *******************************************************************************
- GLOBAL FUNCTION DEFINITIONS
- *******************************************************************************
+ * GLOBAL FUNCTION DEFINITIONS
  ******************************************************************************/
-// NOTIFICACIÓN DESDE INTERRUPCIONES (ISRs de Hardware)
+/* NOTIFICACIÓN DESDE INTERRUPCIONES (ISRs de Hardware) */
 void App_NotifyInputFromISR(void) {
     OS_ERR err;
-    /* Despierta a Task_Inputs usando su semáforo nativo (0 bytes extra en RAM) */
+    /* Despierta a Task_Inputs usando su semáforo nativo (seguro desde ISR) */
     OSTaskSemPost(&TaskInputsTCB, OS_OPT_POST_NONE, &err);
-  }
+}
 
+/*******************************************************************************
+ * PRIVATE FUNCTION DEFINITIONS
+ ******************************************************************************/
+static inline void App_LockData(OS_ERR *p_err) {
+    OSMutexPend(&AppDataMutex, 0u, OS_OPT_PEND_BLOCKING, (CPU_TS *)0, p_err);
+}
+
+static inline void App_UnlockData(OS_ERR *p_err) {
+    OSMutexPost(&AppDataMutex, OS_OPT_POST_NONE, p_err);
+}
 
 /* =========================================================================
  * THREAD 1: ADQUISICIÓN Y DECODIFICACIÓN DE ENTRADAS (Prioridad 4)
  * ========================================================================= */
 static void Task_Inputs(void *p_arg) {
-    OS_ERR    err;
-    CPU_TS    ts;
-    app_msg_t out_msg;
+    OS_ERR err;
+    CPU_TS ts;
 
     (void)p_arg;
 
@@ -107,19 +112,28 @@ static void Task_Inputs(void *p_arg) {
         OSTaskSemPend(0u, OS_OPT_PEND_BLOCKING, &ts, &err);
 
         if (err == OS_ERR_NONE) {
-            /* 2. Aquí consultaremos a los drivers (card.c y wheel.c):
+            bool any_input_ready = false;
+
+            /* 2. Aquí consultarás a los drivers (card.c y wheel.c) fuera del Mutex.
+             *    Luego tomas AppDataMutex únicamente para volcar el resultado en g_app:
              *
-             *    - Si card.c completó lectura:
-             *      out_msg.field.type  = EVT_CARD_SWIPED;
-             *      out_msg.field.value = id_leido;
-             *      OSTaskQPost(&TaskAccessTCB, out_msg.as_ptr, sizeof(void *), OS_OPT_POST_FIFO, &err);
-             *
-             *    - Si wheel.c detectó giro o clic:
-             *      out_msg.field.type  = EVT_ENC_ROTATE;
-             *      out_msg.field.value = paso; // +1 o -1
-             *      OSTaskQPost(&TaskAccessTCB, out_msg.as_ptr, sizeof(void *), OS_OPT_POST_FIFO, &err);
+             *    App_LockData(&err);
+             *    if (card_ok) {
+             *        g_app.card_id       = id_leido;
+             *        g_app.new_card_flag = true;
+             *        any_input_ready     = true;
+             *    }
+             *    if (wheel_delta != 0) {
+             *        g_app.encoder_delta += wheel_delta;
+             *        any_input_ready      = true;
+             *    }
+             *    App_UnlockData(&err);
              */
-            (void)out_msg;
+
+            /* 3. Si se cargó algún dato nuevo en g_app, despertar a Task_AccessCtrl */
+            if (any_input_ready) {
+                OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
+            }
         }
     }
 }
@@ -128,70 +142,80 @@ static void Task_Inputs(void *p_arg) {
  * THREAD 2: LÓGICA PRINCIPAL DE CONTROL DE ACCESO (Prioridad 5)
  * ========================================================================= */
 static void Task_AccessCtrl(void *p_arg) {
-    OS_ERR         err;
-    OS_MSG_SIZE    msg_size;
-    CPU_TS         ts;
-    app_msg_t      rx_msg;
-    app_msg_t      vis_msg;
+    OS_ERR        err;
+    CPU_TS        ts;
 
-    /* Variables de estado locales del thread (nadie más las toca) */
-    access_state_t current_state = STATE_WAIT_CARD;
-    uint32_t       active_card_id = 0u;
-    uint8_t        pin_digits[4]  = {0u};
-    uint8_t        digit_index    = 0u;
+    /* Copias locales para trabajar fuera de la sección crítica del Mutex */
+    app_state_t   local_state;
+    bool          has_new_card;
+    uint32_t      local_card_id;
+    int8_t        local_delta;
+    enc_btn_evt_t local_btn;
 
     (void)p_arg;
 
-    /* Ordenar pantalla inicial en reposo */
-    vis_msg.field.type  = VIS_CMD_IDLE;
-    vis_msg.field.value = 0;
-    OSTaskQPost(&TaskDisplayTCB, vis_msg.as_ptr, sizeof(void *), OS_OPT_POST_FIFO, &err);
-
     while (DEF_ON) {
-        /* Timeout dinámico:
-         * - En reposo (WAIT_CARD): espera infinita (0u)
-         * - Ingresando PIN o puerta abierta: timeout de 10000 ms (10 seg) */
-        OS_TICK timeout = (current_state == STATE_WAIT_CARD) ? 0u : 10000u;
+        /* Consultar estado actual bajo Mutex para decidir el timeout de espera */
+        App_LockData(&err);
+        local_state = g_app.state;
+        App_UnlockData(&err);
 
-        rx_msg.as_ptr = OSTaskQPend(timeout,
-                                    OS_OPT_PEND_BLOCKING,
-                                    &msg_size,
-                                    &ts,
-                                    &err);
+        /* En reposo espera infinita (0u); ingresando PIN o puerta abierta 10000 ticks (10 s) */
+        OS_TICK timeout = (local_state == APP_STATE_WAIT_CARD) ? 0u : 10000u;
+
+        OSSemPend(&AccessWakeSem, timeout, OS_OPT_PEND_BLOCKING, &ts, &err);
 
         if (err == OS_ERR_NONE) {
-            /* Procesar evento recibido desde Task_Inputs según el estado actual */
-            switch (current_state) {
-                case STATE_WAIT_CARD:
-                    if (rx_msg.field.type == EVT_CARD_SWIPED) {
-                        active_card_id = (uint32_t)rx_msg.field.value;
-                        digit_index    = 0u;
-                        current_state  = STATE_ENTER_PIN;
+            /* 1. Extraer y limpiar entradas pendientes de g_app bajo Mutex */
+            App_LockData(&err);
+            has_new_card         = g_app.new_card_flag;
+            local_card_id        = g_app.card_id;
+            local_delta          = g_app.encoder_delta;
+            local_btn            = g_app.encoder_btn;
 
-                        vis_msg.field.type  = VIS_CMD_ENTER_PIN;
-                        vis_msg.field.value = 0;
-                        OSTaskQPost(&TaskDisplayTCB, vis_msg.as_ptr, sizeof(void *), OS_OPT_POST_FIFO, &err);
+            g_app.new_card_flag  = false;
+            g_app.encoder_delta  = 0;
+            g_app.encoder_btn    = ENC_BTN_NONE;
+            App_UnlockData(&err);
+
+            /* 2. Ejecutar transición de la FSM (sin bloquear el Mutex mientras validas) */
+            switch (local_state) {
+                case APP_STATE_WAIT_CARD:
+                    if (has_new_card) {
+                        /* Ejemplo: pasar a ingreso de PIN */
+                        App_LockData(&err);
+                        g_app.state         = APP_STATE_ENTER_PIN;
+                        g_app.pin_index     = 0u;
+                        g_app.display_dirty = true;
+                        App_UnlockData(&err);
+
+                        OSSemPost(&DisplayWakeSem, OS_OPT_POST_1, &err);
                     }
                     break;
 
-                case STATE_ENTER_PIN:
-                    /* Aquí irá la lógica con EVT_ENC_ROTATE, EVT_ENC_BTN_SHORT y EVT_ENC_BTN_LONG */
-                    (void)active_card_id;
-                    (void)pin_digits;
-                    (void)digit_index;
+                case APP_STATE_ENTER_PIN:
+                    /* Aquí procesarás local_delta y local_btn, actualizarás g_app bajo Mutex
+                     * y postearás DisplayWakeSem cuando cambie la pantalla */
+                    (void)local_card_id;
+                    (void)local_delta;
+                    (void)local_btn;
                     break;
 
-                case STATE_DOOR_OPEN:
-                case STATE_ACCESS_DENIED:
+                case APP_STATE_ACCESS_GRANTED:
+                case APP_STATE_ACCESS_DENIED:
+                case APP_STATE_ADMIN_MENU:
                 default:
                     break;
             }
         } else if (err == OS_ERR_TIMEOUT) {
-            /* Venció el tiempo de espera (inactividad o cierre automático de puerta) */
-            current_state = STATE_WAIT_CARD;
-            vis_msg.field.type  = VIS_CMD_IDLE;
-            vis_msg.field.value = 0;
-            OSTaskQPost(&TaskDisplayTCB, vis_msg.as_ptr, sizeof(void *), OS_OPT_POST_FIFO, &err);
+            /* Timeout de inactividad o cierre automático: volver a estado reposo */
+            App_LockData(&err);
+            g_app.state         = APP_STATE_WAIT_CARD;
+            g_app.pin_index     = 0u;
+            g_app.display_dirty = true;
+            App_UnlockData(&err);
+
+            OSSemPost(&DisplayWakeSem, OS_OPT_POST_1, &err);
         }
     }
 }
@@ -201,41 +225,61 @@ static void Task_AccessCtrl(void *p_arg) {
  * ========================================================================= */
 static void Task_Display(void *p_arg) {
     OS_ERR      err;
-    OS_MSG_SIZE msg_size;
     CPU_TS      ts;
-    app_msg_t   cmd_msg;
 
-    uint8_t     current_mode = VIS_CMD_IDLE;
+    /* Copia local del snapshot visual */
+    app_state_t vis_state;
+    uint8_t     vis_pin_index;
+    uint8_t     vis_floor;
+    uint8_t     vis_brightness;
+    bool        needs_full_redraw;
 
     (void)p_arg;
 
     while (DEF_ON) {
-        /* Espera órdenes visuales con timeout de 100 ms para refrescar animaciones */
-        cmd_msg.as_ptr = OSTaskQPend(100u,
-                                     OS_OPT_PEND_BLOCKING,
-                                     &msg_size,
-                                     &ts,
-                                     &err);
+        /* Duerme hasta que Task_AccessCtrl postee DisplayWakeSem o pasen 100 ms (animaciones) */
+        OSSemPend(&DisplayWakeSem, 100u, OS_OPT_PEND_BLOCKING, &ts, &err);
 
-        if (err == OS_ERR_NONE) {
-            current_mode = cmd_msg.field.type;
-            /* Actualizar estado visual inmediato según cmd_msg.field.type y cmd_msg.field.value */
+        /* Leer snapshot consistente de g_app bajo Mutex */
+        App_LockData(&err);
+        vis_state           = g_app.state;
+        vis_pin_index       = g_app.pin_index;
+        vis_floor           = g_app.granted_floor;
+        vis_brightness      = g_app.brightness;
+        needs_full_redraw   = g_app.display_dirty;
+        g_app.display_dirty = false;
+        App_UnlockData(&err);
+
+        if (needs_full_redraw) {
+            /* Redibujar estado completo según vis_state, vis_pin_index, vis_floor y vis_brightness */
+            (void)vis_state;
+            (void)vis_pin_index;
+            (void)vis_floor;
+            (void)vis_brightness;
         } else if (err == OS_ERR_TIMEOUT) {
-            /* Ejecutar siguiente frame de animación según current_mode (si aplica) */
-            (void)current_mode;
+            /* Avanzar frame de animación periódica (cada 100 ms) */
         }
     }
 }
 
-
-
-
-
+/* =========================================================================
+ * INICIALIZACIÓN DE LA APLICACIÓN (Llamada desde main.c antes de OSStart)
+ * ========================================================================= */
 void App_Init(void) {
+    OS_ERR err;
 
-	OS_ERR err;
+    /* 1. Inicializar estado global en valores por defecto */
+    memset(&g_app, 0, sizeof(g_app));
+    g_app.state         = APP_STATE_WAIT_CARD;
+    g_app.brightness    = 50u;
+    g_app.display_dirty = true;
 
-    /* Thread de Entradas: no necesita cola propia (q_size = 0), usa su semáforo nativo */
+    /* 2. Crear Mutex y Semáforos del kernel antes de lanzar las tareas */
+    OSMutexCreate(&AppDataMutex, "App Data Mutex", &err);
+    OSSemCreate(&AccessWakeSem, "Access Wake Sem", 0u, &err);
+    OSSemCreate(&DisplayWakeSem, "Display Wake Sem", 1u, &err); // Arranca en 1 para dibujar estado inicial
+
+    /* 3. Crear los 3 Threads (todos con q_size = 0u porque usamos g_app + Mutex) */
     OSTaskCreate(&TaskInputsTCB,
                  "Inputs Task",
                  Task_Inputs,
@@ -248,7 +292,6 @@ void App_Init(void) {
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-    /* Thread de Control de Acceso: cola nativa de 10 mensajes */
     OSTaskCreate(&TaskAccessTCB,
                  "Access Control Task",
                  Task_AccessCtrl,
@@ -257,11 +300,10 @@ void App_Init(void) {
                  &TaskAccessStk[0],
                  TASK_ACCESS_STK_SIZE / 10u,
                  TASK_ACCESS_STK_SIZE,
-                 10u, 0u, (void *)0,
+                 0u, 0u, (void *)0,
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-    /* Thread de Visualización: cola nativa de 8 mensajes */
     OSTaskCreate(&TaskDisplayTCB,
                  "Display Task",
                  Task_Display,
@@ -270,15 +312,12 @@ void App_Init(void) {
                  &TaskDisplayStk[0],
                  TASK_DISPLAY_STK_SIZE / 10u,
                  TASK_DISPLAY_STK_SIZE,
-                 8u, 0u, (void *)0,
+                 0u, 0u, (void *)0,
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-	// TODO: Inicializar los drivers -> Voy a necesitar usar
-	// callbacks para poder utilizar parámetros del RTOS en la
-	// definición de las interrupciones (PORT_HANDLERS) utilizadas
-
-
+    /* TODO: Inicializar los drivers (card, wheel, display) 
+    pasando App_NotifyInputFromISR como callback */
 }
 
 
