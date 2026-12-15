@@ -97,6 +97,7 @@ bool gpioRead (pin_t pin);
 
 void fallingEdgeIRQC(pin_t pin);
 void risingEdgeIRQC(pin_t pin);
+void bothEdgesIRQC(pin_t pin);
 void gpioPullUp(pin_t pin);
 
 void cleanFlags(pin_t pin);

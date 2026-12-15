@@ -135,6 +135,15 @@ void risingEdgeIRQC(pin_t pin)
     pPorts[port]->PCR[number] |= PORT_PCR_IRQC(0b1001);
 }
 
+void bothEdgesIRQC(pin_t pin)
+{
+    uint8_t port = PIN2PORT(pin);
+    uint8_t number = PIN2NUM(pin);
+
+    pPorts[port]->PCR[number] &= ~PORT_PCR_IRQC_MASK;
+    pPorts[port]->PCR[number] |= PORT_PCR_IRQC(0b1011); // Either edge (rising & falling)
+}
+
 void gpioPullUp(pin_t pin)
 {
     uint8_t port = PIN2PORT(pin);

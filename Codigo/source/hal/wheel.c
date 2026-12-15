@@ -1,218 +1,275 @@
-#include "mcal/gpio.h"
-
-#include "board.h"
 #include "hal/wheel.h"
-#include "mcal/SysTick.h"
-#include "hal/leds.h"
+#include "hal/board.h"
 #include "hal/IRQN_Ports.h"
+#include "mcal/gpio.h"
+#include "hardware.h"
+#include <stddef.h>
 
-#define WHEEL_READ_TIME	10
+#define WHEEL_EVT_QUEUE_SIZE    8u
+#define TWO_BIT_MASK            0x03u
 
-#define BUFFER_SIZE		100 			// Number of elements of encoderData
+/* =========================================================================
+ * VARIABLES INTERNAS DEL DRIVER
+ * ========================================================================= */
+static wheel_ready_cb_t     onWheelReadyCb      = NULL;
+static wheel_get_ticks_cb_t getTicksCb          = NULL;
 
-#define TWO_BIT_MASK 	0x03
+/* Cola circular interna de eventos generados por la ISR */
+static volatile wheel_input_t evtQueue[WHEEL_EVT_QUEUE_SIZE];
+static volatile uint8_t       qHead             = 0u;
+static volatile uint8_t       qTail             = 0u;
+static volatile uint8_t       qCount            = 0u;
 
-#define CLICKHOLDTIME 250
-#define DOUBLECLICKTIME 200
-#define CLICKENABLETIME 100
+/* Estado de cuadratura (canales A y B) */
+static volatile uint8_t       prevAB            = 0u;
+static volatile int8_t        quadAcc           = 0;
 
+/* Estado temporal del pulsador (canal D - activo bajo con pull-up) */
+static volatile bool          btnIsDown         = false;
+static volatile bool          waitingSecondClick = false;
+static volatile uint32_t      lastBtnEdgeTime   = 0u;
+static volatile uint32_t      btnDownTime       = 0u;
+static volatile uint32_t      firstClickUpTime  = 0u;
 
-enum
-{
-	FIRSTC,
-	SECONDC,
-	THIRDC
+/* Tabla de transición en cuadratura */
+static const int8_t quadTable[4][4] = {
+    /* curr: 00, 01, 10, 11   | prev */
+    {  0, -1, +1,  0 },    /* 00 */
+    { +1,  0,  0, -1 },    /* 01 */
+    { -1,  0,  0, +1 },    /* 10 */
+    {  0, +1, -1,  0 }     /* 11 */
 };
 
-enum 
+/* =========================================================================
+ * FUNCIONES PRIVADAS
+ * ========================================================================= */
+static void wheelHandler(void);
+static void pushEventFromISR(wheel_input_t evt);
+static void checkDoubleClickTimeout(void);
+
+static void pushEventFromISR(wheel_input_t evt)
 {
-    NOTCLICK,
-    INCLICK,
-    X2CLICK,
-    IN2CLICK
-};
+    if (evt == IDLE) {
+        return;
+    }
 
+    if (qCount < WHEEL_EVT_QUEUE_SIZE) {
+        evtQueue[qHead] = evt;
+        qHead = (uint8_t)((qHead + 1u) % WHEEL_EVT_QUEUE_SIZE);
+        qCount++;
+    }
 
-typedef union {
-    uint8_t raw;
-    struct {
-        uint8_t rcha :1;
-        uint8_t rchb :1;
-        uint8_t rchd :1;
-        uint8_t free :5;
-    };
-} encoder_t;
-
-// Variables Globales (de verdad)
-bool wheelInputFlag;
-
-// variables globales del archivo
-static encoder_t encoderData[BUFFER_SIZE];
-static uint32_t idx = 0;		// Global idx to move through encoderData
-static uint32_t timeCounter = 0;
-
-
-
-void wheelReadGPIO(void);
-
-
-
-
-bool wheelInit()
-{
-	// Inicializar dos puertos para leer los canales A y B de la ruedita
-	if(!gpioInit(PIN_RCHA)) {
-		return false;		// Si no se inicializa bien, devuelve un false
-	}
-	if(!gpioInit(PIN_RCHB)) {
-		return false;		// Si no se inicializa bien, devuelve un false
-	}
-	if(!gpioInit(PIN_RCHD)) {
-		return false;		// Si no se inicializa bien, devuelve un false
-	}
-	gpioMode(PIN_RCHA, INPUT);
-	gpioMode(PIN_RCHB, INPUT);
-	gpioMode(PIN_RCHD, INPUT);
-
-
-	pisr_register(wheelReadGPIO, WHEEL_READ_TIME);		// Read wheel data every WHEEL_READ_TIME (ms)
-	return true;
+    if (onWheelReadyCb != NULL) {
+        onWheelReadyCb();
+    }
 }
 
-void wheelReadGPIO(void) {
-	//toggleInterruptFlag();
-	encoderData[idx].rcha = gpioRead(PIN_RCHA);
-	encoderData[idx].rchb = gpioRead(PIN_RCHB);
-	encoderData[idx].rchd = gpioRead(PIN_RCHD);
-	encoderData[idx].free = 0;
+static void checkDoubleClickTimeout(void)
+{
+    if (!waitingSecondClick || (getTicksCb == NULL)) {
+        return;
+    }
 
-	idx++;
-	if(idx > BUFFER_SIZE - 1) {			// idx lives between 0 and 19
-		idx = idx % BUFFER_SIZE;
-	}
-	timeCounter += 1;
-	//toggleInterruptFlag();
+    uint32_t now = getTicksCb();
+
+    /* Si el botón no está apretado y ya venció la ventana de doble clic -> confirmar CLICK */
+    if (!btnIsDown && ((now - firstClickUpTime) >= WHEEL_DOUBLE_CLICK_MS)) {
+        __disable_irq();
+        if (waitingSecondClick && !btnIsDown) {
+            waitingSecondClick = false;
+            if (qCount < WHEEL_EVT_QUEUE_SIZE) {
+                evtQueue[qHead] = CLICK;
+                qHead = (uint8_t)((qHead + 1u) % WHEEL_EVT_QUEUE_SIZE);
+                qCount++;
+            }
+        }
+        __enable_irq();
+    }
 }
 
+/* =========================================================================
+ * INICIALIZACIÓN
+ * ========================================================================= */
+bool wheelInit(wheel_ready_cb_t on_input_cb, wheel_get_ticks_cb_t get_ticks_cb)
+{
+    onWheelReadyCb = on_input_cb;
+    getTicksCb     = get_ticks_cb;
 
+    if (!gpioInit(PIN_RCHA) ||
+        !gpioInit(PIN_RCHB) ||
+        !gpioInit(PIN_RCHD)) {
+        return false;
+    }
 
+    gpioMode(PIN_RCHA, INPUT);
+    gpioMode(PIN_RCHB, INPUT);
+    gpioMode(PIN_RCHD, INPUT);
+
+    gpioPullUp(PIN_RCHA);
+    gpioPullUp(PIN_RCHB);
+    gpioPullUp(PIN_RCHD);
+
+    /* Leer estado inicial de reposo antes de habilitar interrupciones */
+    uint8_t a = gpioRead(PIN_RCHA) ? 1u : 0u;
+    uint8_t b = gpioRead(PIN_RCHB) ? 1u : 0u;
+    prevAB    = (uint8_t)((a << 1u) | b);
+    btnIsDown = !gpioRead(PIN_RCHD);
+
+    /* Interrupción por ambos flancos (subida y bajada) en los 3 canales */
+    bothEdgesIRQC(PIN_RCHA);
+    bothEdgesIRQC(PIN_RCHB);
+    bothEdgesIRQC(PIN_RCHD);
+
+    cleanFlags(PIN_RCHA);
+    cleanFlags(PIN_RCHB);
+    cleanFlags(PIN_RCHD);
+
+    /* Habilitar NVIC y registrar callback en el/los puertos correspondientes */
+    uint8_t portA = PIN2PORT(PIN_RCHA);
+    uint8_t portB = PIN2PORT(PIN_RCHB);
+    uint8_t portD = PIN2PORT(PIN_RCHD);
+
+    init_nvic(portA);
+    setCallbacks(portA, wheelHandler, 1u);
+
+    if (portB != portA) {
+        init_nvic(portB);
+        setCallbacks(portB, wheelHandler, 1u);
+    }
+    if ((portD != portA) && (portD != portB)) {
+        init_nvic(portD);
+        setCallbacks(portD, wheelHandler, 1u);
+    }
+
+    return true;
+}
+
+/* =========================================================================
+ * HANDLER DE INTERRUPCIÓN (Ejecutado dentro de PORTx_IRQHandler)
+ * ========================================================================= */
+static void wheelHandler(void)
+{
+    PORT_Type * const pPorts[5] = PORT_BASE_PTRS;
+
+    uint8_t portA = PIN2PORT(PIN_RCHA);
+    uint8_t portB = PIN2PORT(PIN_RCHB);
+    uint8_t portD = PIN2PORT(PIN_RCHD);
+
+    uint32_t maskA = (1u << PIN2NUM(PIN_RCHA));
+    uint32_t maskB = (1u << PIN2NUM(PIN_RCHB));
+    uint32_t maskD = (1u << PIN2NUM(PIN_RCHD));
+
+    bool irqA = (pPorts[portA]->ISFR & maskA) != 0u;
+    bool irqB = (pPorts[portB]->ISFR & maskB) != 0u;
+    bool irqD = (pPorts[portD]->ISFR & maskD) != 0u;
+
+    uint32_t now = (getTicksCb != NULL) ? getTicksCb() : 0u;
+
+    /* ---------------------------------------------------------------------
+     * 1. GIRO EN CUADRATURA (Canales A y B)
+     * --------------------------------------------------------------------- */
+    if (irqA || irqB) {
+        if (irqA) { cleanFlags(PIN_RCHA); }
+        if (irqB) { cleanFlags(PIN_RCHB); }
+
+        uint8_t a = gpioRead(PIN_RCHA) ? 1u : 0u;
+        uint8_t b = gpioRead(PIN_RCHB) ? 1u : 0u;
+        uint8_t currAB = (uint8_t)((a << 1u) | b) & TWO_BIT_MASK;
+
+        int8_t delta = quadTable[prevAB][currAB];
+        prevAB = currAB;
+        quadAcc += delta;
+
+        if (quadAcc >= WHEEL_STEPS_PER_DETENT) {
+            quadAcc = 0;
+            pushEventFromISR(RIGHTTURN);
+        } else if (quadAcc <= -WHEEL_STEPS_PER_DETENT) {
+            quadAcc = 0;
+            pushEventFromISR(LEFTTURN);
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 2. PULSADOR DEL ENCODER (Canal D - Con debounce y timestamps)
+     * --------------------------------------------------------------------- */
+    if (irqD) {
+        cleanFlags(PIN_RCHD);
+
+        /* Filtro anti-rebote mecánico: ignorar flancos muy cercanos */
+        if ((now - lastBtnEdgeTime) < WHEEL_DEBOUNCE_MS) {
+            return;
+        }
+        lastBtnEdgeTime = now;
+
+        bool currentPressed = !gpioRead(PIN_RCHD); // Activo en bajo
+
+        if (currentPressed && !btnIsDown) {
+            /* Flanco de bajada válido: el usuario acaba de presionar el botón */
+            btnIsDown   = true;
+            btnDownTime = now;
+        } else if (!currentPressed && btnIsDown) {
+            /* Flanco de subida válido: el usuario acaba de soltar el botón */
+            btnIsDown = false;
+            uint32_t holdDuration = now - btnDownTime;
+
+            if (holdDuration >= WHEEL_CLICK_HOLD_MS) {
+                /* Pulsación larga -> emitir CLICKHOLD inmediatamente */
+                waitingSecondClick = false;
+                pushEventFromISR(CLICKHOLD);
+            } else {
+                /* Pulsación corta -> evaluar si es 1er clic o 2do clic */
+                if (waitingSecondClick && ((now - firstClickUpTime) <= WHEEL_DOUBLE_CLICK_MS)) {
+                    waitingSecondClick = false;
+                    pushEventFromISR(DOUBLECLICK);
+                } else {
+                    waitingSecondClick = true;
+                    firstClickUpTime   = now;
+                    /* Despertamos a Task_Inputs para que arme su timeout de doble clic */
+                    if (onWheelReadyCb != NULL) {
+                        onWheelReadyCb();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* =========================================================================
+ * API PÚBLICA PARA Task_Inputs
+ * ========================================================================= */
+bool wheelAvailable(void)
+{
+    checkDoubleClickTimeout();
+    return (qCount > 0u);
+}
 
 wheel_input_t readWheel(void)
 {
-    static uint32_t clickState = 0;
-    clickState = !encoderData[idx].rchd;
-    static uint32_t pressState = IDLE;
+    checkDoubleClickTimeout();
 
-    static uint8_t prev = 0;
-    static int8_t acc = 0;
-
-    uint8_t curr = (encoderData[idx].raw & TWO_BIT_MASK);
-
-    static const int8_t table[4][4] = {
- // curr  00, 01, 10, 11	prev
-        { 0, -1, +1,  0}, // 00
-        {+1,  0,  0, -1}, // 01
-        {-1,  0,  0, +1}, // 10
-        { 0, +1, -1,  0} //  11
-    };
-
-    int8_t delta = table[prev][curr];
-
-    uint8_t diff = prev ^ curr;
-
-    // detectar salto doble
-    if(diff == 0x03) {
-        if(acc > 0) delta = +2;
-        else if(acc < 0) delta = -2;
-        else delta = 0; // ambiguo
+    if (qCount == 0u) {
+        return IDLE;
     }
 
-    acc += delta;
-    prev = curr;
+    __disable_irq();
+    wheel_input_t evt = evtQueue[qTail];
+    qTail = (uint8_t)((qTail + 1u) % WHEEL_EVT_QUEUE_SIZE);
+    qCount--;
+    __enable_irq();
 
-    if(acc >= 3) {
-        acc = 0;
-        return RIGHTTURN;
-				}
-    else if(acc <= -3) {
-        acc = 0;
-        return LEFTTURN;
-    }
-    if (timeCounter < CLICKENABLETIME)
-    {
-
-    }
-    else
-	{
-		switch (pressState)
-		{
-			default:
-			case NOTCLICK:
-				if (clickState == 1)
-				{
-					pressState = INCLICK;
-					timeCounter = 0;
-				}
-				else {
-					pressState = NOTCLICK;
-				}
-				break;
-			case INCLICK:
-				if (clickState == 1)
-				{
-					pressState = INCLICK;
-				}
-				else
-				{
-					if (timeCounter >= CLICKHOLDTIME)
-					{
-						pressState = NOTCLICK;
-						timeCounter = 0;
-						return CLICKHOLD;
-					}
-					else
-					{
-						pressState = X2CLICK;
-						timeCounter = 0;
-					}
-				}
-				break;
-			case X2CLICK:
-				if (clickState == 0 && timeCounter <= DOUBLECLICKTIME)
-				{
-					pressState = X2CLICK;
-				}
-				else if (clickState == 0 && timeCounter > DOUBLECLICKTIME)
-				{
-
-					pressState = NOTCLICK;
-					timeCounter = 0;
-					return CLICK;
-				}
-				else if (clickState == 1 && timeCounter <= DOUBLECLICKTIME)
-				{
-					pressState = IN2CLICK;
-					timeCounter = 0;
-				}
-				break;
-			case IN2CLICK:
-				if (clickState == 1)
-				{
-					pressState = IN2CLICK;
-				}
-				else
-				{
-					pressState = NOTCLICK;
-					timeCounter = 0;
-					return DOUBLECLICK;
-				}
-				break;
-		}
-	}
-
-	return IDLE;
-
+    return evt;
 }
 
+uint32_t wheelGetPendingTimeoutMs(void)
+{
+    if (!waitingSecondClick || btnIsDown || (getTicksCb == NULL)) {
+        return 0u;
+    }
 
+    uint32_t elapsed = getTicksCb() - firstClickUpTime;
+    if (elapsed >= WHEEL_DOUBLE_CLICK_MS) {
+        return 1u; // Ya venció, despertar en el próximo tick para emitir CLICK
+    }
 
+    return (WHEEL_DOUBLE_CLICK_MS - elapsed);
+}

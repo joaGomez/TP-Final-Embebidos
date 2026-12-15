@@ -11,7 +11,7 @@
 #include "MK64F12.h"
 #include "system_MK64F12.h"
 #include <os.h>
-#include <stdbool.h>
+#include <string.h>
 
 #include "app/display_intensity.h"
 #include "app/id_input.h"
@@ -26,7 +26,7 @@
 #include "hal/display.h"
 #include "hal/leds.h"
 #include "hal/system.h"
-#include "hal/timers.h"
+// #include "hal/timers.h"  /* Ya está incluido en app_types.h */
 #include "hal/wheel.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -113,14 +113,15 @@ static void Task_Inputs(void *p_arg) {
     OS_CPU_SysTickInitFreq(SystemCoreClock);
 
     while (DEF_ON) {
-        /* 1. Duerme (0% CPU) hasta que una ISR llame a App_NotifyInputFromISR() */
-        OSTaskSemPend(0u, OS_OPT_PEND_BLOCKING, &ts, &err);
+        /* 1. Duerme hasta que una ISR llame a App_NotifyInputFromISR()
+         *    o venza la ventana de doble clic si hay un 1er clic pendiente */
+        OS_TICK wait_ticks = (OS_TICK)wheelGetPendingTimeoutMs();
+        OSTaskSemPend(wait_ticks, OS_OPT_PEND_BLOCKING, &ts, &err);
 
-        if (err == OS_ERR_NONE) {
-            bool any_input_ready = false;
+        if ((err == OS_ERR_NONE) || (err == OS_ERR_TIMEOUT)) {
 
             /* -------------------------------------------------------------
-             * LECTOR DE TARJETA MAGNÉTICA (card.c)
+             * LECTOR DE TARJETA MAGNÉTICA
              * ------------------------------------------------------------- */
             if (cardAvailable()) {
                 char     card_str[8];
@@ -142,18 +143,34 @@ static void Task_Inputs(void *p_arg) {
                 g_app.new_card_flag = true;
                 App_UnlockData(&err);
 
-                any_input_ready = true;
+                /* Despertar a Task_AccessCtrl para procesar la tarjeta */
+                OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
             }
 
             /* -------------------------------------------------------------
-             * ENCODER ROTATIVO (wheel.c)
-             * -------------------------------------------------------------
-             * if (wheelAvailable()) { ... }
-             */
+             * ENCODER ROTATIVO
+             * ------------------------------------------------------------- */
+            if (wheelAvailable()) {
+                wheel_input_t evt = readWheel();
 
-            /* 3. Si se cargó algún dato nuevo en g_app, despertar a Task_AccessCtrl */
-            if (any_input_ready) {
-                OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
+                if (evt != IDLE) {
+                    App_LockData(&err);
+                    g_app.wheel_evt      = evt;
+                    g_app.new_wheel_flag = true;
+                    App_UnlockData(&err);
+
+                    /* Despertar a Task_AccessCtrl para procesar este gesto */
+                    OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
+                }
+
+                /* Si todavía quedan más eventos en evtQueue, ceder 1 tick para que
+                * Task_AccessCtrl (Prio 5) consuma el actual antes de sacar el siguiente */
+                if (wheelAvailable()) {
+                    OSTimeDly(1u, OS_OPT_TIME_DLY, &err);
+                    if (TaskInputsTCB.SemCtr == 0u) {
+                        OSTaskSemPost(&TaskInputsTCB, OS_OPT_POST_NONE, &err);
+                    }
+                }
             }
         }
     }
@@ -337,9 +354,13 @@ void App_Init(void) {
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-    /* TODO: Inicializar los drivers (wheel, display) */
-
+    
+    
     cardInit(App_NotifyInputFromISR, App_GetTicks);
+
+    wheelInit(App_NotifyInputFromISR, App_GetTicks);
+
+    /* TODO: Inicializar los drivers (display) */
 }
 
 
