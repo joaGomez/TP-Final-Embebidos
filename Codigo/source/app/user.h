@@ -7,19 +7,26 @@
 ////////////////////////////////////////////////////////////////////////////////
 //                Definitions
 
-#define MAX_USERS 10
+#define MAX_USERS   10
+#define NUM_FLOORS  3u   // Cantidad de pisos/oficinas representados en la matriz LED
+
+#define FLOOR_1     0u
+#define FLOOR_2     1u
+#define FLOOR_3     2u
+
 
 // User Information Data Type
 typedef struct USER {
-  char id[8];
-  char password[5];
-  bool adminPermit;
-  bool fullPass;
+  char    id[8];
+  char    password[5];
+  uint8_t floor;         // Piso asignado al usuario (0 .. NUM_FLOORS - 1)
+  bool    adminPermit;
+  bool    fullPass;
 } user_t;
 
+// Starts initial userDataset
 extern user_t userDataset[];
 
-// Starts initial userDataset
 
 #ifdef ADMIN
 bool initUserSystem(void);

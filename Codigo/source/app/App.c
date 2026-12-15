@@ -16,7 +16,7 @@
 #include "app/display_intensity.h"
 #include "app/id_input.h"
 #include "app/pass_input.h"
-#include "app/user.h"
+// #include "app/user.h"     /* Ya está incluido en app_types.h */
 #include "app/utils.h"
 #include "app/app_types.h"
 
@@ -33,6 +33,21 @@
 
 // #define DEBUG
 
+/* TODO LIST 
+
+TODO: Debe haber al menos 9 tarjetas pregrabadas:
+● Tarjetas 1, 2 y 3: Usuarios del piso 1.
+● Tarjetas 4, 5 y 6: Usuarios del piso 2.
+● Tarjetas 7, 8 y 9: Usuarios del piso 3.
+
+TODO: Inicializar los drivers que si fallan salen o prenden un LED
+
+
+
+*/
+
+
+
 /*******************************************************************************
  * CONSTANT AND MACRO DEFINITIONS USING #DEFINE
  ******************************************************************************/
@@ -44,25 +59,37 @@
 #define TASK_ACCESS_STK_SIZE    512u    // 512 * 4 bytes = 2 KB (maneja lógica y usuarios)
 #define TASK_DISPLAY_STK_SIZE   256u    // 256 * 4 bytes = 1 KB
 
+#define DISPLAY_Q_SIZE          8u      // Capacidad de la cola de mensajes hacia Task_Display
+
+/* Tiempos de control de acceso (en ticks = ms) */
+#define TIMEOUT_INACTIVITY_MS   15000u  // 15 s de inactividad -> vuelve a reposo
+#define TIMEOUT_DOOR_OPEN_MS    5000u   // 5 s pestillo abierto (consigna)
+#define TIMEOUT_MSG_MS          3000u   // 3 s carteles de error / confirmación
+#define MAX_FAILED_ATTEMPTS     3u      // Bloqueo de ID tras 3 intentos fallidos
+
 /*******************************************************************************
  * STATIC VARIABLES WITH FILE LEVEL SCOPE (TCBs, Stacks, g_app, Mutex y Semáforos)
  ******************************************************************************/
-static OS_TCB   TaskInputsTCB;
-static CPU_STK  TaskInputsStk[TASK_INPUTS_STK_SIZE];
+static OS_TCB        TaskInputsTCB;
+static CPU_STK       TaskInputsStk[TASK_INPUTS_STK_SIZE];
 
-static OS_TCB   TaskAccessTCB;
-static CPU_STK  TaskAccessStk[TASK_ACCESS_STK_SIZE];
+static OS_TCB        TaskAccessTCB;
+static CPU_STK       TaskAccessStk[TASK_ACCESS_STK_SIZE];
 
-static OS_TCB   TaskDisplayTCB;
-static CPU_STK  TaskDisplayStk[TASK_DISPLAY_STK_SIZE];
+static OS_TCB        TaskDisplayTCB;
+static CPU_STK       TaskDisplayStk[TASK_DISPLAY_STK_SIZE];
 
-/* Estructura global compartida entre los 3 threads (como lo manejamos en el TP1) */
-static app_t    g_app;
+/* Estructura global compartida entre Task_Inputs y Task_AccessCtrl */
+static app_t         g_app;
 
-/* Objetos de sincronización y exclusión mutua del RTOS */
-static OS_MUTEX AppDataMutex;           // Protege acceso concurrente a g_app
-static OS_SEM   AccessWakeSem;          // Despierta Task_AccessCtrl ante nuevas entradas
-static OS_SEM   DisplayWakeSem;         // Despierta Task_Display ante cambios visuales
+/* Objetos de sincronización del RTOS */
+static OS_MUTEX      AppDataMutex;      // Protege g_app entre Task_Inputs y Task_AccessCtrl
+static OS_SEM        AccessWakeSem;     // Despierta Task_AccessCtrl ante eventos de entrada
+static OS_Q          DisplayQueue;      // Message Queue: Task_AccessCtrl -> Task_Display
+
+/* Pool estático circular para los mensajes enviados por DisplayQueue */
+static display_msg_t DisplayMsgPool[DISPLAY_Q_SIZE];
+static uint8_t       DisplayMsgPoolIdx = 0u;
 
 /*******************************************************************************
  * FUNCTION PROTOTYPES FOR PRIVATE FUNCTIONS WITH FILE LEVEL SCOPE
@@ -73,6 +100,9 @@ static void Task_Display(void *p_arg);
 
 static inline void App_LockData(OS_ERR *p_err);
 static inline void App_UnlockData(OS_ERR *p_err);
+
+static void App_SendDisplayMsg(display_msg_type_t type, uint8_t updated_floor, const uint8_t *counts);
+static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass, int8_t *idx_dataset);
 
 /*******************************************************************************
  * GLOBAL FUNCTION DEFINITIONS
@@ -98,6 +128,50 @@ static inline void App_LockData(OS_ERR *p_err) {
 
 static inline void App_UnlockData(OS_ERR *p_err) {
     OSMutexPost(&AppDataMutex, OS_OPT_POST_NONE, p_err);
+}
+
+/* Publica un mensaje en la Message Queue hacia Task_Display sin bloquearse */
+static void App_SendDisplayMsg(display_msg_type_t type, uint8_t updated_floor, const uint8_t *counts) {
+    OS_ERR err;
+    display_msg_t *msg = &DisplayMsgPool[DisplayMsgPoolIdx];
+    DisplayMsgPoolIdx = (uint8_t)((DisplayMsgPoolIdx + 1u) % DISPLAY_Q_SIZE);
+
+    msg->type          = type;
+    msg->updated_floor = updated_floor;
+    if (counts != NULL) {
+        memcpy(msg->floor_counts, counts, NUM_FLOORS);
+    } else {
+        memset(msg->floor_counts, 0, NUM_FLOORS);
+    }
+
+    OSQPost(&DisplayQueue,
+            (void *)msg,
+            (OS_MSG_SIZE)sizeof(display_msg_t),
+            OS_OPT_POST_FIFO,
+            &err);
+}
+
+/* Restaura el estado de reposo y el cartel inicial en el display de 7 segmentos */
+static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass, int8_t *idx_dataset) {
+    OS_ERR err;
+
+    memset(id_buf, 0, ID_LEN);
+    memset(pass_buf, 0, PASS_LEN);
+    *full_pass   = false;
+    *idx_dataset = 0;
+
+    turnOffDisplayLed(0);
+    turnOffDisplayLed(1);
+    turnOffDisplayLed(2);
+    ledOff(RED);
+    ledOff(GREEN);
+    ledOn(BLUE);
+
+    writeString("CLICK TO LOG IN - DOUBLE CLICK FOR INTENSITY");
+
+    App_LockData(&err);
+    g_app.state = APP_STATE_INITIAL;
+    App_UnlockData(&err);
 }
 
 /* =========================================================================
@@ -183,119 +257,293 @@ static void Task_AccessCtrl(void *p_arg) {
     OS_ERR        err;
     CPU_TS        ts;
 
-    /* Copias locales para trabajar fuera de la sección crítica del Mutex */
-    app_state_t   local_state;
+    /* Variables locales de la FSM (análogas al struct app del TP1) */
+    app_state_t   state = APP_STATE_INITIAL;
+    char          id[ID_LEN]     = {0};
+    char          pass[PASS_LEN] = {0};
+    bool          fullPass       = false;
+    int8_t        idxDataset     = 0;
+
+    /* Seguridad: intentos fallidos consecutivos y bloqueo por usuario */
+    uint8_t       failedAttempts[MAX_USERS] = {0};
+    bool          userBlocked[MAX_USERS]    = {false};
+
+    /* Copias locales de entradas extraídas bajo Mutex */
     bool          has_new_card;
     uint32_t      local_card_id;
-    int8_t        local_delta;
-    enc_btn_evt_t local_btn;
+    bool          local_card_err;
+    bool          has_new_wheel;
+    wheel_input_t local_wheel_evt;
 
     (void)p_arg;
 
+    /* Inicializar estado visual de arranque */
+    App_EnterInitialState(id, pass, &fullPass, &idxDataset);
+
     while (DEF_ON) {
-        /* Consultar estado actual bajo Mutex para decidir el timeout de espera */
-        App_LockData(&err);
-        local_state = g_app.state;
-        App_UnlockData(&err);
+        /* 1. Determinar timeout dinámico según el estado actual */
+        OS_TICK timeout;
+        switch (state) {
+            case APP_STATE_INITIAL:
+                timeout = 0u;                       // Reposo absoluto (0% CPU)
+                break;
+            case APP_STATE_DOOR_OPEN:
+                timeout = TIMEOUT_DOOR_OPEN_MS;     // 5 s pestillo abierto
+                break;
+            case APP_STATE_SHOW_MSG:
+                timeout = TIMEOUT_MSG_MS;           // 3 s cartel informativo/error
+                break;
+            case APP_STATE_INPUT_ID:
+            case APP_STATE_INPUT_PASS:
+            case APP_STATE_CHANGE_PASS:
+            case APP_STATE_DISPLAY_INTENSITY:
+            default:
+                timeout = TIMEOUT_INACTIVITY_MS;    // 15 s por inactividad
+                break;
+        }
 
-        /* En reposo espera infinita (0u); ingresando PIN o puerta abierta 10000 ticks (10 s) */
-        OS_TICK timeout = (local_state == APP_STATE_WAIT_CARD) ? 0u : 10000u;
-
+        /* 2. Dormir hasta recibir entrada desde Task_Inputs o vencer timeout */
         OSSemPend(&AccessWakeSem, timeout, OS_OPT_PEND_BLOCKING, &ts, &err);
 
-        if (err == OS_ERR_NONE) {
-            /* 1. Extraer y limpiar entradas pendientes de g_app bajo Mutex */
+        /* 3. Caso Timeout: cerrar puerta, terminar mensaje o cancelar por inactividad */
+        if (err == OS_ERR_TIMEOUT) {
+            state = APP_STATE_INITIAL;
+            App_EnterInitialState(id, pass, &fullPass, &idxDataset);
+            continue;
+        }
+
+        if (err != OS_ERR_NONE) {
+            continue;
+        }
+
+        /* 4. Extraer y limpiar eventos pendientes de g_app bajo Mutex */
+        App_LockData(&err);
+        has_new_card         = g_app.new_card_flag;
+        local_card_id        = g_app.card_id;
+        local_card_err       = g_app.card_read_error;
+        g_app.new_card_flag  = false;
+
+        has_new_wheel        = g_app.new_wheel_flag;
+        local_wheel_evt      = g_app.wheel_evt;
+        g_app.new_wheel_flag = false;
+        g_app.wheel_evt      = IDLE;
+        App_UnlockData(&err);
+
+        /* 5. Atajo de Tarjeta Magnética (válido en INITIAL o mientras escribe ID) */
+        if (has_new_card && ((state == APP_STATE_INITIAL) || (state == APP_STATE_INPUT_ID))) {
+            ledOff(BLUE);
+            if (local_card_err) {
+                ledOn(RED);
+                writeString("CARD ERROR");
+                state = APP_STATE_SHOW_MSG;
+            } else {
+                /* Formatear uint32_t a 8 caracteres ASCII sin '\0' final para searchId() */
+                char card_ascii[9];
+                snprintf(card_ascii, sizeof(card_ascii), "%08lu", (unsigned long)local_card_id);
+                memcpy(id, card_ascii, ID_LEN);
+
+                if (searchId(id, &idxDataset)) {
+                    if (userBlocked[idxDataset]) {
+                        ledOn(RED);
+                        writeString("ID BLOCKED");
+                        state = APP_STATE_SHOW_MSG;
+                    } else {
+                        state = APP_STATE_INPUT_PASS;
+                        initPassInput();
+                    }
+                } else {
+                    ledOn(RED);
+                    writeString("INVALID ID");
+                    state = APP_STATE_SHOW_MSG;
+                }
+            }
+
             App_LockData(&err);
-            has_new_card         = g_app.new_card_flag;
-            local_card_id        = g_app.card_id;
-            local_delta          = g_app.encoder_delta;
-            local_btn            = g_app.encoder_btn;
-
-            g_app.new_card_flag  = false;
-            g_app.encoder_delta  = 0;
-            g_app.encoder_btn    = ENC_BTN_NONE;
+            g_app.state = state;
             App_UnlockData(&err);
+            continue;
+        }
 
-            /* 2. Ejecutar transición de la FSM (sin bloquear el Mutex mientras validas) */
-            switch (local_state) {
-                case APP_STATE_WAIT_CARD:
-                    if (has_new_card) {
-                        /* Ejemplo: pasar a ingreso de PIN */
+        /* 6. Procesamiento de gestos del Encoder según el estado de la FSM */
+        if (!has_new_wheel || (local_wheel_evt == IDLE)) {
+            continue;
+        }
+
+        switch (state) {
+            case APP_STATE_INITIAL:
+                if (local_wheel_evt == CLICK) {
+                    ledOff(BLUE);
+                    state = APP_STATE_INPUT_ID;
+                    initIdInput();
+                } else if (local_wheel_evt == DOUBLECLICK) {
+                    ledOff(BLUE);
+                    state = APP_STATE_DISPLAY_INTENSITY;
+                    cleanDisplay();
+                    writeString("0000");
+                }
+                break;
+
+            case APP_STATE_INPUT_ID: {
+                IdInputState idSt = handleIdInput(id, local_wheel_evt);
+                if (idSt == ID_CANCELLED) {
+                    state = APP_STATE_INITIAL;
+                    App_EnterInitialState(id, pass, &fullPass, &idxDataset);
+                } else if (idSt == ID_CONFIRMED) {
+                    if (searchId(id, &idxDataset)) {
+                        if (userBlocked[idxDataset]) {
+                            ledOn(RED);
+                            writeString("ID BLOCKED");
+                            state = APP_STATE_SHOW_MSG;
+                        } else {
+                            state = APP_STATE_INPUT_PASS;
+                            initPassInput();
+                        }
+                    } else {
+                        ledOn(RED);
+                        writeString("INVALID ID");
+                        state = APP_STATE_SHOW_MSG;
+                    }
+                }
+                break;
+            }
+
+            case APP_STATE_INPUT_PASS: {
+                PassInputState passSt = handlePassInput(pass, local_wheel_evt, &fullPass);
+                if (passSt == PASS_CANCELLED) {
+                    state = APP_STATE_INITIAL;
+                    App_EnterInitialState(id, pass, &fullPass, &idxDataset);
+                } else if (passSt == PASS_CONFIRMED) {
+                    if (checkPass(&idxDataset, pass, fullPass)) {
+                        uint8_t floor = userDataset[idxDataset].floor;
+                        uint8_t counts_snapshot[NUM_FLOORS];
+
+                        if (floor >= NUM_FLOORS) {
+                            floor = FLOOR_1;
+                        }
+
+                        /* Limpiar intentos fallidos */
+                        failedAttempts[idxDataset] = 0u;
+
+                        /* Activar pestillo (LEDs del display + LED verde placa) por 5 s */
+                        ledOn(GREEN);
+                        turnOnDisplayLed(0);
+                        turnOnDisplayLed(2);
+                        writeString("DC TO CHANGE PASS");
+
+                        /* Incrementar contador del piso bajo Mutex y tomar snapshot */
                         App_LockData(&err);
-                        g_app.state         = APP_STATE_ENTER_PIN;
-                        g_app.pin_index     = 0u;
-                        g_app.display_dirty = true;
+                        g_app.granted_floor = floor;
+                        if (g_app.floor_counts[floor] < 255u) {
+                            g_app.floor_counts[floor]++;
+                        }
+                        memcpy(counts_snapshot, g_app.floor_counts, NUM_FLOORS);
                         App_UnlockData(&err);
 
-                        OSSemPost(&DisplayWakeSem, OS_OPT_POST_1, &err);
+                        /* Notificar inmediatamente a Task_Display vía Message Queue */
+                        App_SendDisplayMsg(DISP_MSG_FLOOR_UPDATE, floor, counts_snapshot);
+
+                        state = APP_STATE_DOOR_OPEN;
+                    } else {
+                        failedAttempts[idxDataset]++;
+                        ledOn(RED);
+                        if (failedAttempts[idxDataset] >= MAX_FAILED_ATTEMPTS) {
+                            userBlocked[idxDataset] = true;
+                            writeString("ID BLOCKED");
+                        } else {
+                            writeString("BAD PASS");
+                        }
+                        state = APP_STATE_SHOW_MSG;
                     }
-                    break;
-
-                case APP_STATE_ENTER_PIN:
-                    /* Aquí procesarás local_delta y local_btn, actualizarás g_app bajo Mutex
-                     * y postearás DisplayWakeSem cuando cambie la pantalla */
-                    (void)local_card_id;
-                    (void)local_delta;
-                    (void)local_btn;
-                    break;
-
-                case APP_STATE_ACCESS_GRANTED:
-                case APP_STATE_ACCESS_DENIED:
-                case APP_STATE_ADMIN_MENU:
-                default:
-                    break;
+                }
+                break;
             }
-        } else if (err == OS_ERR_TIMEOUT) {
-            /* Timeout de inactividad o cierre automático: volver a estado reposo */
-            App_LockData(&err);
-            g_app.state         = APP_STATE_WAIT_CARD;
-            g_app.pin_index     = 0u;
-            g_app.display_dirty = true;
-            App_UnlockData(&err);
 
-            OSSemPost(&DisplayWakeSem, OS_OPT_POST_1, &err);
+            case APP_STATE_DOOR_OPEN:
+                /* Durante los 5 s de puerta abierta, DOUBLECLICK habilita cambio de clave */
+                if (local_wheel_evt == DOUBLECLICK) {
+                    turnOffDisplayLed(0);
+                    turnOffDisplayLed(2);
+                    ledOff(GREEN);
+                    (void)handlePassInput(pass, DOUBLECLICK, &fullPass);
+                    state = APP_STATE_CHANGE_PASS;
+                }
+                break;
+
+            case APP_STATE_CHANGE_PASS: {
+                PassInputState passSt = handlePassInput(pass, local_wheel_evt, &fullPass);
+                if (passSt == PASS_CANCELLED) {
+                    state = APP_STATE_INITIAL;
+                    App_EnterInitialState(id, pass, &fullPass, &idxDataset);
+                } else if (passSt == PASS_CHANGE) {
+                    user_t *user = &userDataset[idxDataset];
+                    user->fullPass = fullPass;
+                    changePass(user, pass);
+
+                    turnOnDisplayLed(1);
+                    writeString("PASS CHANGED");
+                    state = APP_STATE_SHOW_MSG;
+                }
+                break;
+            }
+
+            case APP_STATE_DISPLAY_INTENSITY: {
+                IntensityState intSt = handleDisplayIntensity(local_wheel_evt);
+                if (intSt == INTENSITY_CONFIRM) {
+                    state = APP_STATE_INITIAL;
+                    App_EnterInitialState(id, pass, &fullPass, &idxDataset);
+                }
+                break;
+            }
+
+            case APP_STATE_SHOW_MSG:
+            default:
+                /* Ignora giros/clics mientras se muestra cartel de error/confirmación */
+                break;
         }
+
+        /* Sincronizar estado actual en g_app */
+        App_LockData(&err);
+        g_app.state = state;
+        App_UnlockData(&err);
     }
 }
 
 /* =========================================================================
- * THREAD 3: VISUALIZACIÓN Y ANIMACIONES (Prioridad 6)
+ * THREAD 3: VISUALIZACIÓN EN MATRIZ LED VÍA DMA (Prioridad 6)
  * ========================================================================= */
 static void Task_Display(void *p_arg) {
-    OS_ERR      err;
-    CPU_TS      ts;
-
-    /* Copia local del snapshot visual */
-    app_state_t vis_state;
-    uint8_t     vis_pin_index;
-    uint8_t     vis_floor;
-    uint8_t     vis_brightness;
-    bool        needs_full_redraw;
+    OS_ERR         err;
+    OS_MSG_SIZE    msg_size;
+    CPU_TS         ts;
+    display_msg_t *p_msg;
 
     (void)p_arg;
 
+    /* TODO: Inicializar driver de Matriz LED + DMA y dibujar estado inicial (pisos en 0) */
+
     while (DEF_ON) {
-        /* Duerme hasta que Task_AccessCtrl postee DisplayWakeSem o pasen 100 ms (animaciones) */
-        OSSemPend(&DisplayWakeSem, 100u, OS_OPT_PEND_BLOCKING, &ts, &err);
+        /* Espera bloqueado (0% CPU) hasta recibir un mensaje desde Task_AccessCtrl */
+        p_msg = (display_msg_t *)OSQPend(&DisplayQueue,
+                                         0u,
+                                         OS_OPT_PEND_BLOCKING,
+                                         &msg_size,
+                                         &ts,
+                                         &err);
 
-        /* Leer snapshot consistente de g_app bajo Mutex */
-        App_LockData(&err);
-        vis_state           = g_app.state;
-        vis_pin_index       = g_app.pin_index;
-        vis_floor           = g_app.granted_floor;
-        vis_brightness      = g_app.brightness;
-        needs_full_redraw   = g_app.display_dirty;
-        g_app.display_dirty = false;
-        App_UnlockData(&err);
+        if ((err == OS_ERR_NONE) && (p_msg != NULL)) {
+            switch (p_msg->type) {
+                case DISP_MSG_INIT:
+                case DISP_MSG_FLOOR_UPDATE:
+                case DISP_MSG_RESET_COUNTS:
+                    /* TODO: Llamar a la función del driver DMA de la matriz LED
+                     * pasándole p_msg->floor_counts y p_msg->updated_floor */
+                    (void)p_msg->updated_floor;
+                    break;
 
-        if (needs_full_redraw) {
-            /* Redibujar estado completo según vis_state, vis_pin_index, vis_floor y vis_brightness */
-            (void)vis_state;
-            (void)vis_pin_index;
-            (void)vis_floor;
-            (void)vis_brightness;
-        } else if (err == OS_ERR_TIMEOUT) {
-            /* Avanzar frame de animación periódica (cada 100 ms) */
+                case DISP_MSG_ACCESS_DENIED:
+                default:
+                    break;
+            }
         }
     }
 }
@@ -306,18 +554,27 @@ static void Task_Display(void *p_arg) {
 void App_Init(void) {
     OS_ERR err;
 
-    /* 1. Inicializar estado global en valores por defecto */
-    memset(&g_app, 0, sizeof(g_app));
-    g_app.state         = APP_STATE_WAIT_CARD;
-    g_app.brightness    = 50u;
-    g_app.display_dirty = true;
+    /* 1. Inicializar hardware base y periféricos del TP1 */
+    initDisplay();
+    if (ledsInit(WHITE)) {
+        ledOff(WHITE);
+    }
+#ifdef ADMIN
+    if (initUserSystem()) {
+        ledOn(RED);
+    }
+#endif
 
-    /* 2. Crear Mutex y Semáforos del kernel antes de lanzar las tareas */
+    /* 2. Inicializar estado global en valores por defecto */
+    memset(&g_app, 0, sizeof(g_app));
+    g_app.state = APP_STATE_INITIAL;
+
+    /* 3. Crear Mutex, Semáforo y Message Queue del kernel */
     OSMutexCreate(&AppDataMutex, "App Data Mutex", &err);
     OSSemCreate(&AccessWakeSem, "Access Wake Sem", 0u, &err);
-    OSSemCreate(&DisplayWakeSem, "Display Wake Sem", 1u, &err); // Arranca en 1 para dibujar estado inicial
+    OSQCreate(&DisplayQueue, "Display Msg Queue", DISPLAY_Q_SIZE, &err);
 
-    /* 3. Crear los 3 Threads (todos con q_size = 0u porque usamos g_app + Mutex) */
+    /* 4. Crear los 3 Threads */
     OSTaskCreate(&TaskInputsTCB,
                  "Inputs Task",
                  Task_Inputs,
@@ -354,31 +611,14 @@ void App_Init(void) {
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-    
-    
-    cardInit(App_NotifyInputFromISR, App_GetTicks);
+    /* 5. Inicializar drivers con interrupciones y callbacks RTOS */
+    if (!cardInit(App_NotifyInputFromISR, App_GetTicks)) {
+        ledOn(RED);
+    }
+    if (!wheelInit(App_NotifyInputFromISR, App_GetTicks)) {
+        ledOn(RED);
+    }
 
-    wheelInit(App_NotifyInputFromISR, App_GetTicks);
-
-    /* TODO: Inicializar los drivers (display) */
+    /* 6. Enviar dibujo inicial (contadores en 0) a Task_Display */
+    App_SendDisplayMsg(DISP_MSG_INIT, 0u, g_app.floor_counts);
 }
-
-
-/*void resetState(app_t* app) {
-  app->state = INITIAL;
-  app->firstRun = true;
-  app->passVerified = false;
-  app->idxDataset = 0;
-  app->openLockTimer.started = false;
-  app->changePassTimer.started = false;
-  app->invalidIdTimer.started = false;
-  app->badPassTimer.started = false;
-}*/
-/*******************************************************************************
- *******************************************************************************
-                        LOCAL FUNCTION DEFINITIONS
- *******************************************************************************
- ******************************************************************************/
-
-/*******************************************************************************
- ******************************************************************************/

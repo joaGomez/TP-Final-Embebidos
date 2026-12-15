@@ -1,11 +1,21 @@
 #include "app/user.h"
 #include <stdbool.h>
 
-user_t userDataset[] = {
-    {.id = "12341234", .password = "1234", .adminPermit = false, .fullPass = false},
-    {.id = "00000000", .password = "00000", .adminPermit = false, .fullPass = true},
-    {.id = "12345678", .password = "42069", .adminPermit = false, .fullPass = true},
-    {.id = "60612683", .password = "80085", .adminPermit = false, .fullPass = true},
+user_t userDataset[MAX_USERS] = {
+    /* --- PISO 1 (FLOOR_1 = 0u) --- */
+    {.id = "12341234", .password = "1234",  .floor = FLOOR_1, .adminPermit = false, .fullPass = false},
+    {.id = "00000000", .password = "00000", .floor = FLOOR_1, .adminPermit = false, .fullPass = true},
+    {.id = "12345678", .password = "42069", .floor = FLOOR_1, .adminPermit = false, .fullPass = true},
+
+    /* --- PISO 2 (FLOOR_2 = 1u) --- */
+    {.id = "60612683", .password = "80085", .floor = FLOOR_2, .adminPermit = false, .fullPass = true},
+    {.id = "11111111", .password = "1111",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
+    {.id = "22222222", .password = "2222",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
+
+    /* --- PISO 3 (FLOOR_3 = 2u) --- */
+    {.id = "33333333", .password = "3333",  .floor = FLOOR_3, .adminPermit = false, .fullPass = false},
+    {.id = "44444444", .password = "44444", .floor = FLOOR_3, .adminPermit = false, .fullPass = true},
+    {.id = "55555555", .password = "55555", .floor = FLOOR_3, .adminPermit = true,  .fullPass = true},
 };
 
 #ifdef ADMIN
