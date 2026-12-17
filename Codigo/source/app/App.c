@@ -174,6 +174,10 @@ static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass,
     App_UnlockData(&err);
 }
 
+static void App_TimeTickHook(void) {
+  displayTick();
+}
+
 /* =========================================================================
  * THREAD 1: ADQUISICIÓN Y DECODIFICACIÓN DE ENTRADAS (Prioridad 4)
  * ========================================================================= */
@@ -519,7 +523,10 @@ static void Task_Display(void *p_arg) {
 
     (void)p_arg;
 
-    /* TODO: Inicializar driver de Matriz LED + DMA y dibujar estado inicial (pisos en 0) */
+    /* Inicializar driver de Matriz LED + DMA */
+    if (!ledMatrixInit()) {
+        ledOn(RED);
+    }
 
     while (DEF_ON) {
         /* Espera bloqueado (0% CPU) hasta recibir un mensaje desde Task_AccessCtrl */
@@ -533,11 +540,13 @@ static void Task_Display(void *p_arg) {
         if ((err == OS_ERR_NONE) && (p_msg != NULL)) {
             switch (p_msg->type) {
                 case DISP_MSG_INIT:
-                case DISP_MSG_FLOOR_UPDATE:
                 case DISP_MSG_RESET_COUNTS:
-                    /* TODO: Llamar a la función del driver DMA de la matriz LED
-                     * pasándole p_msg->floor_counts y p_msg->updated_floor */
-                    (void)p_msg->updated_floor;
+                    ledMatrixClear();
+                    ledMatrixShow();
+                    break;
+
+                case DISP_MSG_FLOOR_UPDATE:
+                    ledMatrixUpdateFloors(p_msg->floor_counts, p_msg->updated_floor);
                     break;
 
                 case DISP_MSG_ACCESS_DENIED:
@@ -618,6 +627,8 @@ void App_Init(void) {
     if (!wheelInit(App_NotifyInputFromISR, App_GetTicks)) {
         ledOn(RED);
     }
+
+    OS_AppTimeTickHookPtr = App_TimeTickHook;
 
     /* 6. Enviar dibujo inicial (contadores en 0) a Task_Display */
     App_SendDisplayMsg(DISP_MSG_INIT, 0u, g_app.floor_counts);

@@ -1,6 +1,5 @@
 #include "hal/display.h"
 #include "hal/shift.h"
-#include "mcal/SysTick.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -38,9 +37,23 @@ static void updateDisplayRegisters(uint8_t segments, uint8_t digit, uint8_t led)
 static void updateSlideAndBlink();
 
 void initDisplay() {
-  pisr_register(updateDisplay, DISPLAY_UPDATE_RATE);
-  pisr_register(updateSlideAndBlink, DISPLAY_SLIDE_AND_BLINK_RATE);
+  // pisr_register(updateDisplay, DISPLAY_UPDATE_RATE);
+  // pisr_register(updateSlideAndBlink, DISPLAY_SLIDE_AND_BLINK_RATE);
   shiftInit();
+}
+
+void displayTick(void) {
+  static uint16_t updateCnt = 0;
+  static uint16_t slideCnt  = 0;
+
+  if (++updateCnt >= DISPLAY_UPDATE_RATE) {
+    updateCnt = 0;
+    updateDisplay();
+  }
+  if (++slideCnt >= DISPLAY_SLIDE_AND_BLINK_RATE) {
+    slideCnt = 0;
+    updateSlideAndBlink();
+  }
 }
 
 // TODO: replace for `increseDutyPercentage` and `decreaseDutyPercentage`.

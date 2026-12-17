@@ -262,11 +262,21 @@ wheel_input_t readWheel(void)
 
 uint32_t wheelGetPendingTimeoutMs(void)
 {
-    if (!waitingSecondClick || btnIsDown || (getTicksCb == NULL)) {
+    if (getTicksCb == NULL) {
         return 0u;
     }
 
-    uint32_t elapsed = getTicksCb() - firstClickUpTime;
+    __disable_irq();
+    bool     waiting = waitingSecondClick;
+    bool     down    = btnIsDown;
+    uint32_t upTime  = firstClickUpTime;
+    __enable_irq();
+
+    if (!waiting || down) {
+        return 0u;
+    }
+
+    uint32_t elapsed = getTicksCb() - upTime;
     if (elapsed >= WHEEL_DOUBLE_CLICK_MS) {
         return 1u; // Ya venció, despertar en el próximo tick para emitir CLICK
     }

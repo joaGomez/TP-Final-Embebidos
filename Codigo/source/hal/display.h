@@ -75,6 +75,8 @@ bool writeCharacter(char character, uint8_t digit, bool blink);
  */
 void writeString(const char* string);
 
+void displayTick(void);
+
 void cleanDisplay();
 
 void enableDot(uint8_t digit, bool value);
