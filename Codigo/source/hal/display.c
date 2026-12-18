@@ -1,5 +1,5 @@
 #include "hal/display.h"
-#include "hal/shift.h"
+#include "hal/board.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -10,14 +10,10 @@
 // like "345 ", "45  ", "5  1", "  12", " 123", "1234", etc
 #define STR_PADDING 2
 
-// TODO: Remember to fix masks if we change physical connections.
-// NOTE: Asuming the shift registers 0-7 are for the display segments, 8-9 for display digit and 10-11 for leds.
-// #define DISPLAY_MASK 0x03FF // 0b0000'0011'1111'1111
-#define SEG_MASK 0x00FF  // 0b0000'0000'1111'1111
-#define DIGIT_MASK 0x300 // 0b0011'0000'0000'0000
-#define LEDS_MASK 0xC00  // 0b0000'1100'0000'0000
-#define DIGIT_SHIFT 8
-#define LEDS_SHIFT 10
+static const pin_t segmentPins[] = {
+  PIN_SEG_A, PIN_SEG_B, PIN_SEG_C, PIN_SEG_D,
+  PIN_SEG_E, PIN_SEG_F, PIN_SEG_G, PIN_SEG_DP
+};
 
 #define DISPLAY_UPDATE_RATE 2
 #define DISPLAY_SLIDE_AND_BLINK_RATE 2000
@@ -30,16 +26,20 @@ static uint8_t dutyPercentage = 100;
 static bool digitBlink[DIGITS] = {0};
 static uint8_t blinkBuf[DIGITS] = {0};
 
-static bool leds[LED_COUNT] = {0};
-
 static void updateDisplay();
-static void updateDisplayRegisters(uint8_t segments, uint8_t digit, uint8_t led);
+static void driveDigit(uint8_t segments, uint8_t digit);
 static void updateSlideAndBlink();
 
-void initDisplay() {
-  // pisr_register(updateDisplay, DISPLAY_UPDATE_RATE);
-  // pisr_register(updateSlideAndBlink, DISPLAY_SLIDE_AND_BLINK_RATE);
-  shiftInit();
+static void initOutput(pin_t pin) {
+  gpioInit(pin);
+  gpioWrite(pin, LOW);
+  gpioMode(pin, OUTPUT);
+}
+
+void initDisplay(void) {
+  for (uint8_t i = 0; i < 8; ++i) initOutput(segmentPins[i]);
+  initOutput(PIN_SEL0);
+  initOutput(PIN_SEL1);
 }
 
 void displayTick(void) {
@@ -62,16 +62,6 @@ uint8_t getDutyPercentage() {
 }
 void setDutyPercentage(uint8_t percentage) {
   if (0 < percentage && percentage <= 100) dutyPercentage = percentage;
-}
-
-void turnOnDisplayLed(uint8_t idx) {
-  if (idx >= LED_COUNT) return;
-  leds[idx] = true;
-}
-
-void turnOffDisplayLed(uint8_t idx) {
-  if (idx >= LED_COUNT) return;
-  leds[idx] = false;
 }
 
 void enableDot(uint8_t digit, bool value) {
@@ -132,8 +122,6 @@ void cleanDisplay() {
     digitBlink[i] = false;
   }
   displayStringLen = 0;
-
-  for (uint8_t i = 0; i < LED_COUNT; ++i) leds[i] = false;
 }
 
 // Private functions
@@ -141,7 +129,6 @@ void cleanDisplay() {
 static void updateDisplay() {
   static uint8_t currentDigit = 0;
   static uint8_t duty[DIGITS] = {0};
-  static uint8_t currentLed = 0;
 
   uint8_t xsegments = 0;
   if (digitBlink[currentDigit]) {
@@ -150,19 +137,19 @@ static void updateDisplay() {
     xsegments = digits[currentDigit];
   }
   uint8_t segments = -(duty[currentDigit] < dutyPercentage) & xsegments;
-  updateDisplayRegisters(segments, currentDigit, currentLed);
+  driveDigit(segments, currentDigit);
   duty[currentDigit] = (duty[currentDigit] + 10) % 100;
   currentDigit = (currentDigit + 1) % DIGITS; // cicleo por los digitos
-  currentLed = (currentLed + 1) % LED_COUNT;
 }
 
-static void updateDisplayRegisters(uint8_t segments, uint8_t digit, uint8_t led) {
-  uint16_t shiftRegister = 0;
-  shiftRegister = (segments & SEG_MASK) | ((digit << DIGIT_SHIFT) & DIGIT_MASK);
-  if (leds[led]) shiftRegister |= ((led + 1) << LEDS_SHIFT) & LEDS_MASK;
-
-  shiftWriteWord(shiftRegister);
-  shiftOutUpdate();
+static void driveDigit(uint8_t segments, uint8_t digit) {
+  // El decoder siempre está habilitado. Apagar antes de conmutar SEL1:SEL0.
+  for (uint8_t i = 0; i < 8; ++i) gpioWrite(segmentPins[i], LOW);
+  gpioWrite(PIN_SEL0, (digit & 1u) != 0u);
+  gpioWrite(PIN_SEL1, (digit & 2u) != 0u);
+  for (uint8_t i = 0; i < 8; ++i) {
+    if (segments & (1u << i)) gpioWrite(segmentPins[i], HIGH);
+  }
 }
 
 static void updateSlideAndBlink() {

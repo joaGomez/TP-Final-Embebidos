@@ -1,17 +1,17 @@
 #include "mcal/ftm_dma.h"
 #include "MK64F12.h"
+#include "hal/board.h"
 #include <stddef.h>
 
 /* =========================================================================
  * Configuración actual:
- *   Pin:     PTC4 -> ALT4 = FTM0_CH3
- *   DMAMUX:  Source 23 = FTM0_CH3
+ *   Pin:     PTC1 -> ALT4 = FTM0_CH0
+ *   DMAMUX:  Source 20 = FTM0_CH0
  *   eDMA:    Canal 0
  * ========================================================================= */
 #define FTM_INST            FTM0
-#define FTM_CH              3u
+#define FTM_CH              0u
 #define DMA_CH              0u
-#define DMAMUX_SRC_FTM0_CH3 23u
 
 static volatile bool s_dma_busy = false;
 static void (*s_dma_done_cb)(void) = NULL;
@@ -26,8 +26,8 @@ bool ftmDma_Init(uint16_t mod_val) {
     SIM->SCGC6 |= SIM_SCGC6_FTM0_MASK | SIM_SCGC6_DMAMUX_MASK;
     SIM->SCGC7 |= SIM_SCGC7_DMA_MASK;
 
-    /* 2. Configurar PTC4 como ALT4 (FTM0_CH3) */
-    PORTC->PCR[4] = PORT_PCR_MUX(4u);
+    /* 2. Configurar PTC1 como ALT4 (FTM0_CH0) */
+    PORTC->PCR[PIN2NUM(PIN_MATRIX_DOUT)] = PORT_PCR_MUX(4u);
 
     /* 3. Configurar FTM0 en modo Edge-Aligned PWM (High-true) */
     FTM_INST->MODE = FTM_MODE_WPDIS_MASK;   // Deshabilitar protección de escritura
@@ -42,9 +42,9 @@ bool ftmDma_Init(uint16_t mod_val) {
                                       FTM_CnSC_DMA_MASK;
     FTM_INST->CONTROLS[FTM_CH].CnV  = 0u;
 
-    /* 4. Configurar DMAMUX0 Canal 0 -> FTM0_CH3 */
+    /* 4. Configurar DMAMUX0 Canal 0 -> FTM0_CH0 */
     DMAMUX->CHCFG[DMA_CH] = 0u;
-    DMAMUX->CHCFG[DMA_CH] = DMAMUX_CHCFG_ENBL_MASK | DMAMUX_CHCFG_SOURCE(DMAMUX_SRC_FTM0_CH3);
+    DMAMUX->CHCFG[DMA_CH] = DMAMUX_CHCFG_ENBL_MASK | DMAMUX_CHCFG_SOURCE(kDmaRequestMux0FTM0Channel0);
 
     /* 5. Habilitar interrupción de fin de transferencia eDMA (Major Loop Complete) */
     NVIC_SetPriority(DMA0_IRQn, 5u);        // Prioridad explícita compatible con kernel RTOS
@@ -66,7 +66,7 @@ void ftmDma_StartTransfer(const uint16_t *src_buf, uint32_t length) {
     FTM_INST->SC  = 0u;
     FTM_INST->CNT = 0u;
 
-    /* Configurar TCD del canal eDMA 0: RAM (uint16_t[]) -> FTM0->CONTROLS[3].CnV */
+    /* Configurar TCD del canal eDMA 0: RAM (uint16_t[]) -> FTM0->CONTROLS[0].CnV */
     DMA0->TCD[DMA_CH].SADDR       = (uint32_t)src_buf;
     DMA0->TCD[DMA_CH].SOFF        = (int16_t)sizeof(uint16_t);    // Avanza 2 bytes por muestra
     DMA0->TCD[DMA_CH].ATTR        = DMA_ATTR_SSIZE(1u) |          // Source: 16 bits

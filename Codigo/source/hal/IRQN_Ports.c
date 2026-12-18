@@ -13,10 +13,6 @@
 
 static pCallBack_t pCallBackList[CANT_PUERTOS][MAX_INTERRUPT] = {0};
 
-void toggleInterruptFlag(bool fte) {
-    gpioWrite(PIN_INTERRUPTION_FLAG, fte);
-}
-
 /* Función interna común para despachar los callbacks de cualquier puerto */
 static void dispatchPortIRQ(uint8_t port, PORT_Type *pPortBase)
 {
@@ -56,11 +52,6 @@ void setCallbacks(uint8_t port, pCallBack_t pCallBack, uint8_t interruptNum)
 
 void init_nvic(uint8_t port)
 {
-    if (gpioInit(PIN_INTERRUPTION_FLAG))
-    {
-        gpioMode(PIN_INTERRUPTION_FLAG, OUTPUT);
-    }
-
     switch (port)
     {
         case PA:

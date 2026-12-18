@@ -69,8 +69,8 @@ bool cardInit(card_ready_cb_t on_data_ready_cb, card_get_ticks_cb_t get_ticks_cb
 
     cleanFlags(PIN_CARD_CLOCK);
     cleanFlags(PIN_ENABLE_DATA);
-    init_nvic(PC);
     setCallbacks(PC, cardHandler, 0);
+    init_nvic(PC);
 
     return true;
 }
@@ -100,7 +100,7 @@ void cardHandler(void)
     uint32_t now   = (getTicksCb != NULL) ? getTicksCb() : 0u;
 
     // 1. CARD ENABLE (Flanco de inicio de pasada)
-    if (flags & (1u << 0))
+    if (flags & (1u << PIN2NUM(PIN_ENABLE_DATA)))
     {
         cleanFlags(PIN_ENABLE_DATA);
 
@@ -117,7 +117,7 @@ void cardHandler(void)
     }
 
     // 2. CARD CLOCK (Cada bit leído de la banda magnética)
-    if (flags & (1u << 5))
+    if (flags & (1u << PIN2NUM(PIN_CARD_CLOCK)))
     {
         cleanFlags(PIN_CARD_CLOCK);
 

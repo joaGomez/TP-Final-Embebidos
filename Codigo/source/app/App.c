@@ -167,9 +167,6 @@ static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass,
     *full_pass   = false;
     *idx_dataset = 0;
 
-    turnOffDisplayLed(0);
-    turnOffDisplayLed(1);
-    turnOffDisplayLed(2);
     ledOff(RED);
     ledOff(GREEN);
     ledOn(BLUE);
@@ -458,8 +455,6 @@ static void Task_AccessCtrl(void *p_arg) {
                             state = APP_STATE_SHOW_MSG;
                         } else {
                             ledOn(GREEN);
-                            turnOnDisplayLed(0);
-                            turnOnDisplayLed(2);
                             writeString("DC TO CHANGE PASS");
 
                             /* Notificar inmediatamente a Task_Display vía Message Queue */
@@ -485,8 +480,6 @@ static void Task_AccessCtrl(void *p_arg) {
             case APP_STATE_DOOR_OPEN:
                 /* Durante los 5 s de puerta abierta, DOUBLECLICK habilita cambio de clave */
                 if (local_wheel_evt == DOUBLECLICK) {
-                    turnOffDisplayLed(0);
-                    turnOffDisplayLed(2);
                     ledOff(GREEN);
                     (void)handlePassInput(pass, DOUBLECLICK, &fullPass);
                     state = APP_STATE_CHANGE_PASS;
@@ -503,7 +496,7 @@ static void Task_AccessCtrl(void *p_arg) {
                     user->fullPass = fullPass;
                     changePass(user, pass);
 
-                    turnOnDisplayLed(1);
+                    ledOn(GREEN);
                     writeString("PASS CHANGED");
                     state = APP_STATE_SHOW_MSG;
                 }
