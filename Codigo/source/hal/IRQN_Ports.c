@@ -3,6 +3,7 @@
 #include "hal/IRQN_Ports.h"
 #include "hal/board.h"
 #include <os.h>
+#include <stddef.h>
 
 #define CANT_PUERTOS            5u
 #define MAX_INTERRUPT           8u

@@ -38,7 +38,7 @@ void ledMatrixSetPixel(uint8_t x, uint8_t y, rgb_t color);
  * @param floor_counts  Arreglo de tamaño NUM_FLOORS con personas por piso.
  * @param updated_floor Piso recién incrementado (FLOOR_1..FLOOR_3) para resaltarlo.
  */
-void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], uint8_t updated_floor);
+void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], int8_t updated_floor);
 
 /**
  * @brief Convierte el framebuffer RGB a duty-cycles PWM y lanza el eDMA.

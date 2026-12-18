@@ -185,10 +185,10 @@ static void App_TimeTickHook(void) {
   displayTick();
 }
 
-void App_OS_TimeTickHook(void)
+/*void App_OS_TimeTickHook(void)
 {
     displayTick();
-}
+}*/
 
 /* =========================================================================
  * THREAD 1: ADQUISICIÓN Y DECODIFICACIÓN DE ENTRADAS (Prioridad 4)
@@ -355,8 +355,8 @@ static void Task_AccessCtrl(void *p_arg) {
             } else {
                 /* Formatear uint32_t a 8 caracteres ASCII sin '\0' final para searchId() */
                 char card_ascii[9];
-                snprintf(card_ascii, sizeof(card_ascii), "%08lu", (unsigned long)local_card_id);
-                memcpy(id, card_ascii, ID_LEN);
+                //snprintf(card_ascii, sizeof(card_ascii), "%08lu", (unsigned long)local_card_id);
+                //memcpy(id, card_ascii, ID_LEN);
 
                 if (searchId(id, &idxDataset)) {
                     if (userBlocked[idxDataset]) {
