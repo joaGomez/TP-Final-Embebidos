@@ -5,18 +5,23 @@
  ******************************************************************************/
 
 #include "hardware.h"
-#include "testApp/testApp.h"
 #include <os.h>
+#include <cpu.h>
+
+void App_Init (void);
+
+
 
 int main(void) {
     OS_ERR err;
 
-    hw_Init();          // Inicializa relojes y placa base
-    OSInit(&err);       // Inicializa estructuras internas de Micrium uC/OS-III
+    hw_Init();            /* Inicializa relojes (PLL/SystemCoreClock) y placa base */
+    CPU_Init();           /* Inicializa servicios de CPU de Micrium (timestamps/crit) */
+    OSInit(&err);         /* Inicializa estructuras internas de uC/OS-III */
 
-    App_Init();         // Crea tareas, semáforos, colas e inicializa periféricos
+    App_Init();           /* Crea tareas, mutex, semáforos, colas e inicializa periféricos */
 
-    OSStart(&err);      // Inicia el multitasking (no retorna nunca)
+    OSStart(&err);        /* Inicia el scheduler (no retorna nunca) */
 
     while (DEF_ON) { }
     return 0;

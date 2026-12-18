@@ -3,24 +3,22 @@
 #include <stddef.h>
 
 /* =========================================================================
- * TODO: VERIFICAR PIN FÍSICO EN LA FRDM-K64F / PCB PROPIA
- *   Si se cambia el pin de datos de la matriz LED, actualizar:
- *     1. SIM->SCGC5 (PORTx) y PORTx->PCR[n] (ALT correspondiente al FTM)
- *     2. FTM_INST y FTM_CH
- *     3. DMAMUX_SRC_FTMx_CHy (ver tabla "DMA request sources" del Ref. Manual MK64F)
- *     4. DMA_CH y su interrupción DMAx_IRQn / DMAx_IRQHandler
- *
- *   Configuración actual:
- *     Pin:     PTC1 -> ALT4 = FTM0_CH0
- *     DMAMUX:  Source 20 = FTM0_CH0
- *     eDMA:    Canal 0
+ * Configuración actual:
+ *   Pin:     PTC4 -> ALT4 = FTM0_CH3
+ *   DMAMUX:  Source 23 = FTM0_CH3
+ *   eDMA:    Canal 0
  * ========================================================================= */
 #define FTM_INST            FTM0
-#define FTM_CH              3u          // Antes era 0u
+#define FTM_CH              3u
 #define DMA_CH              0u
-#define DMAMUX_SRC_FTM0_CH3 23u         // Antes era 20u (FTM0_CH0)
+#define DMAMUX_SRC_FTM0_CH3 23u
 
 static volatile bool s_dma_busy = false;
+static void (*s_dma_done_cb)(void) = NULL;
+
+void ftmDma_RegisterDoneCallback(void (*cb)(void)) {
+    s_dma_done_cb = cb;
+}
 
 bool ftmDma_Init(uint16_t mod_val) {
     /* 1. Habilitar clocks: PORTC, FTM0, DMAMUX y eDMA */
@@ -28,8 +26,8 @@ bool ftmDma_Init(uint16_t mod_val) {
     SIM->SCGC6 |= SIM_SCGC6_FTM0_MASK | SIM_SCGC6_DMAMUX_MASK;
     SIM->SCGC7 |= SIM_SCGC7_DMA_MASK;
 
-    /* 2. Configurar PTC1 como ALT4 (FTM0_CH0) */
-    PORTC->PCR[4] = PORT_PCR_MUX(4u);   // PTC4 -> ALT4 = FTM0_CH3
+    /* 2. Configurar PTC4 como ALT4 (FTM0_CH3) */
+    PORTC->PCR[4] = PORT_PCR_MUX(4u);
 
     /* 3. Configurar FTM0 en modo Edge-Aligned PWM (High-true) */
     FTM_INST->MODE = FTM_MODE_WPDIS_MASK;   // Deshabilitar protección de escritura
@@ -44,11 +42,12 @@ bool ftmDma_Init(uint16_t mod_val) {
                                       FTM_CnSC_DMA_MASK;
     FTM_INST->CONTROLS[FTM_CH].CnV  = 0u;
 
-    /* 4. Configurar DMAMUX0 Canal 0 -> FTM0_CH0 */
+    /* 4. Configurar DMAMUX0 Canal 0 -> FTM0_CH3 */
     DMAMUX->CHCFG[DMA_CH] = 0u;
     DMAMUX->CHCFG[DMA_CH] = DMAMUX_CHCFG_ENBL_MASK | DMAMUX_CHCFG_SOURCE(DMAMUX_SRC_FTM0_CH3);
 
     /* 5. Habilitar interrupción de fin de transferencia eDMA (Major Loop Complete) */
+    NVIC_SetPriority(DMA0_IRQn, 5u);        // Prioridad explícita compatible con kernel RTOS
     NVIC_ClearPendingIRQ(DMA0_IRQn);
     NVIC_EnableIRQ(DMA0_IRQn);
 
@@ -67,17 +66,17 @@ void ftmDma_StartTransfer(const uint16_t *src_buf, uint32_t length) {
     FTM_INST->SC  = 0u;
     FTM_INST->CNT = 0u;
 
-    /* Configurar TCD del canal eDMA 0: RAM (uint16_t[]) -> FTM0->CONTROLS[0].CnV */
-    DMA0->TCD[DMA_CH].SADDR     = (uint32_t)src_buf;
-    DMA0->TCD[DMA_CH].SOFF      = (int16_t)sizeof(uint16_t);    // Avanza 2 bytes por muestra
-    DMA0->TCD[DMA_CH].ATTR      = DMA_ATTR_SSIZE(1u) |          // Source: 16 bits
-                                  DMA_ATTR_DSIZE(1u);           // Dest:   16 bits
-    DMA0->TCD[DMA_CH].NBYTES_MLNO = sizeof(uint16_t);           // 2 bytes por request de FTM
-    DMA0->TCD[DMA_CH].SLAST     = -((int32_t)(length * sizeof(uint16_t)));
+    /* Configurar TCD del canal eDMA 0: RAM (uint16_t[]) -> FTM0->CONTROLS[3].CnV */
+    DMA0->TCD[DMA_CH].SADDR       = (uint32_t)src_buf;
+    DMA0->TCD[DMA_CH].SOFF        = (int16_t)sizeof(uint16_t);    // Avanza 2 bytes por muestra
+    DMA0->TCD[DMA_CH].ATTR        = DMA_ATTR_SSIZE(1u) |          // Source: 16 bits
+                                    DMA_ATTR_DSIZE(1u);           // Dest:   16 bits
+    DMA0->TCD[DMA_CH].NBYTES_MLNO = sizeof(uint16_t);             // 2 bytes por request de FTM
+    DMA0->TCD[DMA_CH].SLAST       = -((int32_t)(length * sizeof(uint16_t)));
 
-    DMA0->TCD[DMA_CH].DADDR     = (uint32_t)&(FTM_INST->CONTROLS[FTM_CH].CnV);
-    DMA0->TCD[DMA_CH].DOFF      = 0;                            // Destino fijo (registro CnV)
-    DMA0->TCD[DMA_CH].DLAST_SGA = 0;
+    DMA0->TCD[DMA_CH].DADDR       = (uint32_t)&(FTM_INST->CONTROLS[FTM_CH].CnV);
+    DMA0->TCD[DMA_CH].DOFF        = 0;                            // Destino fijo (registro CnV)
+    DMA0->TCD[DMA_CH].DLAST_SGA   = 0;
 
     DMA0->TCD[DMA_CH].CITER_ELINKNO = (uint16_t)length;
     DMA0->TCD[DMA_CH].BITER_ELINKNO = (uint16_t)length;
@@ -100,12 +99,17 @@ bool ftmDma_IsBusy(void) {
  * ISR DE FIN DE TRANSFERENCIA eDMA (Canal 0)
  * ========================================================================= */
 void DMA0_IRQHandler(void) {
-    /* Limpiar flag de interrupción del canal 0 */
+    /* 1. Limpiar flag de interrupción del canal 0 */
     DMA0->CINT = DMA_CINT_CINT(DMA_CH);
 
-    /* Detener FTM0 y dejar salida PWM en 0 (reset limpio para WS2812B) */
+    /* 2. Detener FTM0 y dejar salida PWM en 0 (reset limpio para WS2812B) */
     FTM_INST->SC = 0u;
     FTM_INST->CONTROLS[FTM_CH].CnV = 0u;
 
     s_dma_busy = false;
+
+    /* 3. Notificar a Task_Display (OSSemPost en el callback) */
+    if (s_dma_done_cb != NULL) {
+        s_dma_done_cb();
+    }
 }

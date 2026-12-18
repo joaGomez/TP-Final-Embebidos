@@ -14,6 +14,7 @@
 #include <stdint.h>
 
 #include "mcal/gpio.h"
+#include "mcal/ftm_dma.h"
 
 /*******************************************************************************
  * CONSTANT AND MACRO DEFINITIONS USING #DEFINE

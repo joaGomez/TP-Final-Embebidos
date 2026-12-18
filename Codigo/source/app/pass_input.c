@@ -21,7 +21,13 @@ static void handlePassSelectDigit(wheel_input_t wheelResult);
 static void updateDisplay();
 
 void initPassInput() {
-  input = (pass_input_t){.buf = {0}, .bufIdx = 0, .display = "-   ", .hiddenBuf = "-_-_-"};
+  input = (pass_input_t){
+      .buf = {0},
+      .bufIdx = 0,
+      .bufLen = 0,              
+      .display = "-   ",
+      .hiddenBuf = "-_-_-"
+  };
   state = PASS_EDIT;
   passChange = false;
   cleanDisplay();
@@ -30,21 +36,42 @@ void initPassInput() {
 PassInputState handlePassInput(char* pass, wheel_input_t wheelResult, bool* fullPass) {
   for (uint8_t i = 0; i < DIGITS; ++i) {
     bool isCursor = (i == min(DIGITS - 1, input.bufIdx));
-    bool blink = (state == PASS_EDIT) && isCursor;
+    bool blink = (state == PASS_EDIT || state == PASS_CHANGE_EDIT) && isCursor;
     writeCharacter(input.display[i], i, blink);
-    bool dot = (state == PASS_SELECT_DIGIT) && isCursor;
+    bool dot = (state == PASS_SELECT_DIGIT || state == PASS_CHANGE_SELECT_DIGIT) && isCursor;
     enableDot(i, dot);
   }
 
-  if (state == PASS_EDIT) {
+  if (state == PASS_EDIT || state == PASS_CHANGE_EDIT) {
     handlePassEdit(pass, wheelResult, fullPass);
-  } else if (state == PASS_SELECT_DIGIT) {
+  } else if (state == PASS_SELECT_DIGIT || state == PASS_CHANGE_SELECT_DIGIT) {
     handlePassSelectDigit(wheelResult);
   } else if (state == PASS_CONFIRMED) {
     if (wheelResult == DOUBLECLICK) {
-      state = PASS_CHANGE;
+      /* Al iniciar cambio de clave, limpiar el buffer para no arrastrar el PIN anterior */
+      input = (pass_input_t){
+          .buf = {0},
+          .bufIdx = 0,
+          .bufLen = 0,
+          .display = "-   ",
+          .hiddenBuf = "-_-_-"
+      };
       passChange = true;
+      state = PASS_CHANGE_EDIT;
+      cleanDisplay();
     }
+  } else if (state == PASS_CHANGE) {
+    /* Por seguridad, si alguien entra en PASS_CHANGE lo pasa a edición limpia */
+    input = (pass_input_t){
+        .buf = {0},
+        .bufIdx = 0,
+        .bufLen = 0,
+        .display = "-   ",
+        .hiddenBuf = "-_-_-"
+    };
+    passChange = true;
+    state = PASS_CHANGE_EDIT;
+    cleanDisplay();
   }
 
   return state;

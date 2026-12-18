@@ -16,7 +16,6 @@
 #include "app/display_intensity.h"
 #include "app/id_input.h"
 #include "app/pass_input.h"
-// #include "app/user.h"     /* Ya está incluido en app_types.h */
 #include "app/utils.h"
 #include "app/app_types.h"
 
@@ -25,11 +24,10 @@
 #include "hal/card.h"
 #include "hal/display.h"
 #include "hal/leds.h"
+#include "hal/led_matrix.h"
 #include "hal/system.h"
-// #include "hal/timers.h"  /* Ya está incluido en app_types.h */
 #include "hal/wheel.h"
-#include <stdbool.h>
-#include <stdint.h>
+
 
 // #define DEBUG
 
@@ -87,6 +85,9 @@ static OS_MUTEX      AppDataMutex;      // Protege g_app entre Task_Inputs y Tas
 static OS_SEM        AccessWakeSem;     // Despierta Task_AccessCtrl ante eventos de entrada
 static OS_Q          DisplayQueue;      // Message Queue: Task_AccessCtrl -> Task_Display
 
+static OS_SEM        DmaDoneSem;        // Sincroniza Task_Display con fin de DMA0
+
+
 /* Pool estático circular para los mensajes enviados por DisplayQueue */
 static display_msg_t DisplayMsgPool[DISPLAY_Q_SIZE];
 static uint8_t       DisplayMsgPoolIdx = 0u;
@@ -101,6 +102,7 @@ static void Task_Display(void *p_arg);
 static inline void App_LockData(OS_ERR *p_err);
 static inline void App_UnlockData(OS_ERR *p_err);
 
+static void App_DmaDoneFromISR(void);
 static void App_SendDisplayMsg(display_msg_type_t type, uint8_t updated_floor, const uint8_t *counts);
 static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass, int8_t *idx_dataset);
 
@@ -128,6 +130,11 @@ static inline void App_LockData(OS_ERR *p_err) {
 
 static inline void App_UnlockData(OS_ERR *p_err) {
     OSMutexPost(&AppDataMutex, OS_OPT_POST_NONE, p_err);
+}
+
+static void App_DmaDoneFromISR(void) {
+    OS_ERR err;
+    OSSemPost(&DmaDoneSem, OS_OPT_POST_1, &err);
 }
 
 /* Publica un mensaje en la Message Queue hacia Task_Display sin bloquearse */
@@ -176,6 +183,11 @@ static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass,
 
 static void App_TimeTickHook(void) {
   displayTick();
+}
+
+void App_OS_TimeTickHook(void)
+{
+    displayTick();
 }
 
 /* =========================================================================
@@ -420,6 +432,7 @@ static void Task_AccessCtrl(void *p_arg) {
                     if (checkPass(&idxDataset, pass, fullPass)) {
                         uint8_t floor = userDataset[idxDataset].floor;
                         uint8_t counts_snapshot[NUM_FLOORS];
+                        bool floor_full = false;
 
                         if (floor >= NUM_FLOORS) {
                             floor = FLOOR_1;
@@ -428,25 +441,32 @@ static void Task_AccessCtrl(void *p_arg) {
                         /* Limpiar intentos fallidos */
                         failedAttempts[idxDataset] = 0u;
 
-                        /* Activar pestillo (LEDs del display + LED verde placa) por 5 s */
-                        ledOn(GREEN);
-                        turnOnDisplayLed(0);
-                        turnOnDisplayLed(2);
-                        writeString("DC TO CHANGE PASS");
-
-                        /* Incrementar contador del piso bajo Mutex y tomar snapshot */
+                        /* Verificar tope de 4 personas bajo Mutex y tomar snapshot */
                         App_LockData(&err);
-                        g_app.granted_floor = floor;
-                        if (g_app.floor_counts[floor] < 255u) {
+                        if (g_app.floor_counts[floor] < 4u) {
+                            g_app.granted_floor = floor;
                             g_app.floor_counts[floor]++;
+                            memcpy(counts_snapshot, g_app.floor_counts, NUM_FLOORS);
+                        } else {
+                            floor_full = true;
                         }
-                        memcpy(counts_snapshot, g_app.floor_counts, NUM_FLOORS);
                         App_UnlockData(&err);
 
-                        /* Notificar inmediatamente a Task_Display vía Message Queue */
-                        App_SendDisplayMsg(DISP_MSG_FLOOR_UPDATE, floor, counts_snapshot);
+                        if (floor_full) {
+                            ledOn(RED);
+                            writeString("PISO LLENO"); 
+                            state = APP_STATE_SHOW_MSG;
+                        } else {
+                            ledOn(GREEN);
+                            turnOnDisplayLed(0);
+                            turnOnDisplayLed(2);
+                            writeString("DC TO CHANGE PASS");
 
-                        state = APP_STATE_DOOR_OPEN;
+                            /* Notificar inmediatamente a Task_Display vía Message Queue */
+                            App_SendDisplayMsg(DISP_MSG_FLOOR_UPDATE, floor, counts_snapshot);
+
+                            state = APP_STATE_DOOR_OPEN;
+                        }
                     } else {
                         failedAttempts[idxDataset]++;
                         ledOn(RED);
@@ -475,10 +495,10 @@ static void Task_AccessCtrl(void *p_arg) {
 
             case APP_STATE_CHANGE_PASS: {
                 PassInputState passSt = handlePassInput(pass, local_wheel_evt, &fullPass);
-                if (passSt == PASS_CANCELLED) {
+                if (passSt == PASS_CHANGE_CANCELLED || passSt == PASS_CANCELLED) {
                     state = APP_STATE_INITIAL;
                     App_EnterInitialState(id, pass, &fullPass, &idxDataset);
-                } else if (passSt == PASS_CHANGE) {
+                } else if (passSt == PASS_CHANGE_CONFIRMED) {
                     user_t *user = &userDataset[idxDataset];
                     user->fullPass = fullPass;
                     changePass(user, pass);
@@ -538,20 +558,27 @@ static void Task_Display(void *p_arg) {
                                          &err);
 
         if ((err == OS_ERR_NONE) && (p_msg != NULL)) {
-            switch (p_msg->type) {
-                case DISP_MSG_INIT:
-                case DISP_MSG_RESET_COUNTS:
-                    ledMatrixClear();
-                    ledMatrixShow();
-                    break;
+            /* Esperar sin polling a que termine el frame DMA anterior (timeout 50 ms) */
+            OSSemPend(&DmaDoneSem, 50u, OS_OPT_PEND_BLOCKING, &ts, &err);
 
-                case DISP_MSG_FLOOR_UPDATE:
-                    ledMatrixUpdateFloors(p_msg->floor_counts, p_msg->updated_floor);
-                    break;
+            if ((err == OS_ERR_NONE) || (err == OS_ERR_TIMEOUT)) {
+                switch (p_msg->type) {
+                    case DISP_MSG_INIT:
+                    case DISP_MSG_RESET_COUNTS:
+                        ledMatrixClear();
+                        ledMatrixShow();
+                        break;
 
-                case DISP_MSG_ACCESS_DENIED:
-                default:
-                    break;
+                    case DISP_MSG_FLOOR_UPDATE:
+                        ledMatrixUpdateFloors(p_msg->floor_counts, p_msg->updated_floor);
+                        break;
+
+                    case DISP_MSG_ACCESS_DENIED:
+                    default:
+                        /* No se lanzó transferencia DMA, devolver el semáforo */
+                        OSSemPost(&DmaDoneSem, OS_OPT_POST_1, &err);
+                        break;
+                }
             }
         }
     }
@@ -581,6 +608,7 @@ void App_Init(void) {
     /* 3. Crear Mutex, Semáforo y Message Queue del kernel */
     OSMutexCreate(&AppDataMutex, "App Data Mutex", &err);
     OSSemCreate(&AccessWakeSem, "Access Wake Sem", 0u, &err);
+    OSSemCreate(&DmaDoneSem, "DMA Done Sem", 1u, &err);
     OSQCreate(&DisplayQueue, "Display Msg Queue", DISPLAY_Q_SIZE, &err);
 
     /* 4. Crear los 3 Threads */
@@ -629,6 +657,8 @@ void App_Init(void) {
     }
 
     OS_AppTimeTickHookPtr = App_TimeTickHook;
+    
+    ftmDma_RegisterDoneCallback(App_DmaDoneFromISR);
 
     /* 6. Enviar dibujo inicial (contadores en 0) a Task_Display */
     App_SendDisplayMsg(DISP_MSG_INIT, 0u, g_app.floor_counts);

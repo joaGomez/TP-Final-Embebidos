@@ -23,4 +23,6 @@ void ftmDma_StartTransfer(const uint16_t *src_buf, uint32_t length);
  */
 bool ftmDma_IsBusy(void);
 
+void ftmDma_RegisterDoneCallback(void (*cb)(void));
+
 #endif /* FTM_DMA_H_ */

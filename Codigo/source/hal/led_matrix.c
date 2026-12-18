@@ -23,6 +23,8 @@
 #define WS2812_T0H              ((uint16_t)((FTM_CLK_HZ / 1000000u) * 35u / 100u)) // ~0.35 us
 #define WS2812_T1H              ((uint16_t)((FTM_CLK_HZ / 1000000u) * 80u / 100u)) // ~0.80 us
 
+#define MAX_PEOPLE_PER_FLOOR  4u
+
 /* Brillo moderado para no saturar corriente USB/fuente */
 static const rgb_t COLOR_OFF     = {0u,  0u,  0u};
 static const rgb_t COLOR_FLOOR_1 = {0u,  20u, 0u};   // Verde
@@ -87,49 +89,50 @@ void ledMatrixSetPixel(uint8_t x, uint8_t y, rgb_t color) {
     s_framebuffer[xy_to_index(x, y)] = color;
 }
 
-void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], uint8_t updated_floor) {
-    /* Si el DMA anterior aún no terminó, evitamos corromper el buffer en vuelo */
-    if (ftmDma_IsBusy()) {
-        return;
-    }
+void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], int8_t updated_floor)
+{
+    static const rgb_t floor_colors[NUM_FLOORS] = {
+        COLOR_FLOOR_1,
+        COLOR_FLOOR_2,
+        COLOR_FLOOR_3
+    };
 
-    ledMatrixClear();
+    memset(s_framebuffer, 0, sizeof(s_framebuffer));
 
-    /* Distribución visual en 8 filas:
-     *   FLOOR_1 -> filas 0 y 1 (Verde)
-     *   fila 2  -> separador apagado
-     *   FLOOR_2 -> filas 3 y 4 (Cian/Azul)
-     *   fila 5  -> separador apagado
-     *   FLOOR_3 -> filas 6 y 7 (Ámbar)
-     */
-    const uint8_t base_rows[NUM_FLOORS] = {0u, 3u, 6u};
-    const rgb_t   base_colors[NUM_FLOORS] = {COLOR_FLOOR_1, COLOR_FLOOR_2, COLOR_FLOOR_3};
-
-    for (uint8_t f = 0u; f < NUM_FLOORS; f++) {
-        uint8_t count = floor_counts[f];
-        if (count > MATRIX_COLS) {
-            count = MATRIX_COLS; // Tope visual de barra: 8 columnas
+    for (uint8_t floor = 0u; floor < NUM_FLOORS; floor++) {
+        uint8_t count = floor_counts[floor];
+        if (count > MAX_PEOPLE_PER_FLOOR) {
+            count = MAX_PEOPLE_PER_FLOOR;
         }
 
-        for (uint8_t x = 0u; x < count; x++) {
-            rgb_t c = base_colors[f];
-            /* Resaltar el último LED encendido del piso recién actualizado */
-            if ((f == updated_floor) && (x == (count - 1u))) {
-                c = COLOR_HIGHLIGHT;
+        uint8_t col_start = floor * 2u;
+
+        for (uint8_t p = 0u; p < count; p++) {
+            uint8_t row_base = p * 2u;
+
+            rgb_t color = floor_colors[floor];
+            if ((int8_t)floor == updated_floor && p == (uint8_t)(count - 1u)) {
+                color = COLOR_HIGHLIGHT;
             }
-            ledMatrixSetPixel(x, base_rows[f], c);
-            ledMatrixSetPixel(x, (uint8_t)(base_rows[f] + 1u), c);
+
+            for (uint8_t dy = 0u; dy < 2u; dy++) {
+                for (uint8_t dx = 0u; dx < 2u; dx++) {
+                    uint8_t x = col_start + dx;
+                    uint8_t y = row_base + dy;
+                    s_framebuffer[xy_to_index(x, y)] = color;
+                }
+            }
         }
     }
 
-    (void)COLOR_OFF;
-    ledMatrixShow();
+    encode_framebuffer_to_pwm();
+    ftmDma_StartTransfer(s_dma_pwm_buf, WS2812_DMA_BUF_LEN);
 }
 
 void ledMatrixShow(void) {
-    if (ftmDma_IsBusy()) {
-        return;
-    }
+    //if (ftmDma_IsBusy()) {        /* Dejar comentado si sincronizamos desde task_Display */
+    //    return;
+    //}
     encode_framebuffer_to_pwm();
     ftmDma_StartTransfer(s_dma_pwm_buf, WS2812_DMA_BUF_LEN);
 }
