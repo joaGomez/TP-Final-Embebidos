@@ -114,7 +114,7 @@ static inline void App_LockData(OS_ERR *p_err);
 static inline void App_UnlockData(OS_ERR *p_err);
 
 static void App_DmaDoneFromISR(void);
-static void App_SendDisplayMsg(display_msg_type_t type, uint8_t updated_floor, const uint8_t *counts);
+static void App_SendDisplayMsg(display_msg_type_t type, uint8_t floor, const uint8_t *counts);
 static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass, int8_t *idx_dataset);
 
 /*******************************************************************************
@@ -152,13 +152,13 @@ static void App_DmaDoneFromISR(void) {
 }
 
 /* Publica un mensaje en la Message Queue hacia Task_Display sin bloquearse */
-static void App_SendDisplayMsg(display_msg_type_t type, uint8_t updated_floor, const uint8_t *counts) {
+static void App_SendDisplayMsg(display_msg_type_t type, uint8_t floor, const uint8_t *counts) {
     OS_ERR err;
     display_msg_t *msg = &DisplayMsgPool[DisplayMsgPoolIdx];
     DisplayMsgPoolIdx = (uint8_t)((DisplayMsgPoolIdx + 1u) % DISPLAY_Q_SIZE);
 
-    msg->type          = type;
-    msg->updated_floor = updated_floor;
+    msg->type = type;
+    msg->entering_floor = floor;
     if (counts != NULL) {
         memcpy(msg->floor_counts, counts, NUM_FLOORS);
     } else {
@@ -277,7 +277,7 @@ static void Task_AccessCtrl(void *p_arg) {
     (void)p_arg;
 
     /* OSQPost requiere que el kernel ya esté en ejecución. */
-    App_SendDisplayMsg(DISP_MSG_INIT, 0u, NULL);
+    App_SendDisplayMsg(DISP_MSG_INIT, NUM_FLOORS, NULL);
     /* Inicializar estado visual de arranque */
     App_EnterInitialState(id, pass, &fullPass, &idxDataset);
 
@@ -511,6 +511,25 @@ static void Task_AccessCtrl(void *p_arg) {
 /* =========================================================================
  * THREAD 3: VISUALIZACIÓN EN MATRIZ LED VÍA DMA (Prioridad 6)
  * ========================================================================= */
+#define MATRIX_ROW_DELAY_TICKS (OS_CFG_TICK_RATE_HZ / 2u)
+
+static bool waitForMatrixFrame(void) {
+    OS_ERR err;
+    CPU_TS ts;
+    /* Una señal por trama. Solo esta tarea espera al DMA. */
+    OSSemPend(&DmaDoneSem, 50u, OS_OPT_PEND_BLOCKING, &ts, &err);
+    matrixDiag.waitError = err;
+    if (err == OS_ERR_TIMEOUT) matrixDiag.timeouts++;
+    if (err != OS_ERR_NONE && ledMatrixIsBusy()) {
+        /* Capturar el estado antes de que la reinicialización lo borre. */
+        matrixDiag.dmaError = DMA0->ES;
+        matrixDiag.remaining = DMA0->TCD[0].CITER_ELINKNO;
+        ledOn(RED);
+        ledMatrixInit();
+    }
+    return err == OS_ERR_NONE;
+}
+
 static void Task_Display(void *p_arg) {
     OS_ERR         err;
     OS_MSG_SIZE    msg_size;
@@ -542,26 +561,28 @@ static void Task_Display(void *p_arg) {
         switch (p_msg->type) {
             case DISP_MSG_INIT:
             case DISP_MSG_RESET_COUNTS:
-                ledMatrixUpdateFloors((const uint8_t[NUM_FLOORS]){0}, -1);
+                ledMatrixUpdateFloors((const uint8_t[NUM_FLOORS]){0});
                 break;
-            case DISP_MSG_FLOOR_UPDATE:
-                ledMatrixUpdateFloors(p_msg->floor_counts, p_msg->updated_floor);
+            case DISP_MSG_FLOOR_UPDATE: {
+                // Copiar el mensaje antes de dormir para no depender del pool circular.
+                const display_msg_t entry = *p_msg;
+                const OS_TICK start = OSTimeGet(&err);
+                ledMatrixShowFirstRow(entry.floor_counts, entry.entering_floor);
+                if (waitForMatrixFrame()) {
+                    // Descontar el tiempo de transmisión de la primera trama.
+                    OS_TICK elapsed = OSTimeGet(&err) - start;
+                    if (elapsed < MATRIX_ROW_DELAY_TICKS) {
+                        OSTimeDly(MATRIX_ROW_DELAY_TICKS - elapsed, OS_OPT_TIME_DLY, &err);
+                    }
+                }
+                ledMatrixUpdateFloors(entry.floor_counts);
                 break;
+            }
             default:
                 continue;
         }
 
-        /* Una señal por trama. Solo esta tarea espera al DMA. */
-        OSSemPend(&DmaDoneSem, 50u, OS_OPT_PEND_BLOCKING, &ts, &err);
-        matrixDiag.waitError = err;
-        if (err == OS_ERR_TIMEOUT) matrixDiag.timeouts++;
-        if (err != OS_ERR_NONE && ledMatrixIsBusy()) {
-            /* Capturar el estado antes de que la reinicialización lo borre. */
-            matrixDiag.dmaError = DMA0->ES;
-            matrixDiag.remaining = DMA0->TCD[0].CITER_ELINKNO;
-            ledOn(RED);
-            ledMatrixInit();
-        }
+        waitForMatrixFrame();
     }
 }
 

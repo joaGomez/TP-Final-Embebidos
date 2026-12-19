@@ -9,13 +9,14 @@ user_t userDataset[MAX_USERS] = {
 
     /* --- PISO 2 (FLOOR_2 = 1u) --- */
     {.id = "60612683", .password = "80085", .floor = FLOOR_2, .adminPermit = false, .fullPass = true},
-    {.id = "11111111", .password = "1111",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
-    {.id = "22222222", .password = "2222",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
+    {.id = "10000000", .password = "1111",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
+    {.id = "11000000", .password = "1111",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
+	{.id = "67000000", .password = "6767",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
 
     /* --- PISO 3 (FLOOR_3 = 2u) --- */
-    {.id = "33333333", .password = "3333",  .floor = FLOOR_3, .adminPermit = false, .fullPass = false},
-    {.id = "44444444", .password = "44444", .floor = FLOOR_3, .adminPermit = false, .fullPass = true},
-    {.id = "55555555", .password = "55555", .floor = FLOOR_3, .adminPermit = true,  .fullPass = true},
+    {.id = "20000000", .password = "2222",  .floor = FLOOR_3, .adminPermit = false, .fullPass = false},
+    {.id = "30000000", .password = "3333", .floor = FLOOR_3, .adminPermit = false, .fullPass = false},
+    {.id = "40000000", .password = "4444", .floor = FLOOR_3, .adminPermit = true,  .fullPass = false},
 };
 
 #ifdef ADMIN

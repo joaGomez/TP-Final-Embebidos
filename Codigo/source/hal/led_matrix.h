@@ -27,7 +27,7 @@ bool ledMatrixInit(void);
 void ledMatrixClear(void);
 
 /**
- * @brief Establece el color de un píxel (x, y) con mapeo tipo zig-zag (serpentina).
+ * @brief Establece el color de un píxel (x, y) por filas de izquierda a derecha, con y=0 en la base.
  */
 void ledMatrixSetPixel(uint8_t x, uint8_t y, rgb_t color);
 
@@ -36,9 +36,11 @@ void ledMatrixSetPixel(uint8_t x, uint8_t y, rgb_t color);
  *        desde Task_AccessCtrl y dispara la transferencia DMA.
  *
  * @param floor_counts  Arreglo de tamaño NUM_FLOORS con personas por piso.
- * @param updated_floor Piso recién incrementado (FLOOR_1..FLOOR_3) para resaltarlo.
  */
-void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], int8_t updated_floor);
+void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS]);
+
+/* Omite solo la fila superior del último ingreso al piso indicado. */
+void ledMatrixShowFirstRow(const uint8_t floor_counts[NUM_FLOORS], uint8_t enteringFloor);
 
 /**
  * @brief Convierte el framebuffer RGB a duty-cycles PWM y lanza el eDMA.

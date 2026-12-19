@@ -13,24 +13,22 @@
 
 #define MAX_PEOPLE_PER_FLOOR  4u
 
-/* Brillo moderado para no saturar corriente USB/fuente */
-static const rgb_t COLOR_POWER = {0u, 0u, 20u}; // Indicadores azules de encendido
-static const rgb_t COLOR_FLOOR_1 = {0u,  20u, 0u};   // Verde
-static const rgb_t COLOR_FLOOR_2 = {0u,  12u, 24u};  // Cian/Azul
-static const rgb_t COLOR_FLOOR_3 = {24u, 10u, 0u};   // Ámbar/Naranja
-static const rgb_t COLOR_HIGHLIGHT = {30u, 30u, 30u}; // Destello suave en el último ingreso
+/* Azul al máximo para compensar su baja intensidad en la matriz. */
+static const rgb_t COLOR_POWER = {20u, 20u, 0u}; // Amarillo en columnas 7 y 8
+// Cada fila de la tabla enumera los ocupantes de abajo hacia arriba.
+static const rgb_t FLOOR_COLORS[NUM_FLOORS][MAX_PEOPLE_PER_FLOOR] = {
+    [FLOOR_1] = {{0,20,0}, {20,20,0}, {20,0,0}, {20,20,20}},
+    [FLOOR_2] = {{0,0,200}, {200,180,0}, {0,0,200}, {200,200,200}},
+    [FLOOR_3] = {{20,0,0}, {20,0,200}, {0,0,200}, {200,200,200}}
+};
 
 /* Buffers estáticos en RAM */
 static rgb_t    s_framebuffer[MATRIX_LEDS];
 static uint32_t s_dma_pwm_buf[WS2812_DMA_BUF_LEN];
 
-/* Mapeo (x, y) -> índice lineal en matriz 8x8 zig-zag (serpentina) */
+/* La cadena comienza abajo a la izquierda. Todas las filas avanzan hacia la derecha. */
 static uint8_t xy_to_index(uint8_t x, uint8_t y) {
-    if ((y & 1u) == 0u) {
-        return (uint8_t)((y * MATRIX_COLS) + x);
-    } else {
-        return (uint8_t)((y * MATRIX_COLS) + (MATRIX_COLS - 1u - x));
-    }
+    return (uint8_t)(y * MATRIX_COLS + x);
 }
 
 /* Convierte el framebuffer RGB (orden GRB) al buffer PWM para eDMA */
@@ -70,45 +68,32 @@ void ledMatrixSetPixel(uint8_t x, uint8_t y, rgb_t color) {
     s_framebuffer[xy_to_index(x, y)] = color;
 }
 
-void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], int8_t updated_floor)
+void ledMatrixShowFirstRow(const uint8_t floor_counts[NUM_FLOORS], uint8_t enteringFloor)
 {
-    static const rgb_t floor_colors[NUM_FLOORS] = {
-        COLOR_FLOOR_1,
-        COLOR_FLOOR_2,
-        COLOR_FLOOR_3
-    };
-
     ledMatrixClear();
     ledMatrixSetPixel(6u, 0u, COLOR_POWER);
     ledMatrixSetPixel(7u, 0u, COLOR_POWER);
 
-    for (uint8_t floor = 0u; floor < NUM_FLOORS; floor++) {
+    // Dos columnas por piso, dos filas por persona desde la base.
+    for (uint8_t floor = 0; floor < NUM_FLOORS; ++floor) {
         uint8_t count = floor_counts[floor];
-        if (count > MAX_PEOPLE_PER_FLOOR) {
-            count = MAX_PEOPLE_PER_FLOOR;
-        }
-
-        uint8_t col_start = floor * 2u;
-
-        for (uint8_t p = 0u; p < count; p++) {
-            uint8_t row_base = p * 2u;
-
-            rgb_t color = floor_colors[floor];
-            if ((int8_t)floor == updated_floor && p == (uint8_t)(count - 1u)) {
-                color = COLOR_HIGHLIGHT;
-            }
-
-            for (uint8_t dy = 0u; dy < 2u; dy++) {
-                for (uint8_t dx = 0u; dx < 2u; dx++) {
-                    uint8_t x = col_start + dx;
-                    uint8_t y = row_base + dy;
-                    s_framebuffer[xy_to_index(x, y)] = color;
-                }
-            }
+        if (count > MAX_PEOPLE_PER_FLOOR) count = MAX_PEOPLE_PER_FLOOR;
+        uint8_t x = 2u * floor;
+        uint8_t rows = 2u * count;
+        if (floor == enteringFloor && rows > 0u) --rows;
+        for (uint8_t y = 0; y < rows; ++y) {
+            const rgb_t color = FLOOR_COLORS[floor][y / 2u];
+            ledMatrixSetPixel(x, y, color);
+            ledMatrixSetPixel(x + 1u, y, color);
         }
     }
 
     ledMatrixShow();
+}
+
+void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS]) {
+    // Ningún piso pendiente de completar.
+    ledMatrixShowFirstRow(floor_counts, NUM_FLOORS);
 }
 
 void ledMatrixShow(void) {

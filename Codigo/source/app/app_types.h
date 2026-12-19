@@ -36,7 +36,7 @@ typedef enum {
 
 typedef struct {
     display_msg_type_t type;
-    uint8_t            updated_floor;           // Piso que acaba de recibir un ingreso
+    uint8_t            entering_floor; // Solo para DISP_MSG_FLOOR_UPDATE
     uint8_t            floor_counts[NUM_FLOORS];// Copia actualizada de contadores por piso
 } display_msg_t;
 
