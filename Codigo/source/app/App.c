@@ -18,6 +18,7 @@
 #include "app/pass_input.h"
 #include "app/utils.h"
 #include "app/app_types.h"
+#include "app/occupancy.h"
 
 // FOR INIT
 #include "hal/board.h"
@@ -412,7 +413,6 @@ static void Task_AccessCtrl(void *p_arg) {
                     if (checkPass(&idxDataset, pass, fullPass)) {
                         uint8_t floor = userDataset[idxDataset].floor;
                         uint8_t counts_snapshot[NUM_FLOORS];
-                        bool floor_full = false;
 
                         if (floor >= NUM_FLOORS) {
                             floor = FLOOR_1;
@@ -421,18 +421,17 @@ static void Task_AccessCtrl(void *p_arg) {
                         /* Limpiar intentos fallidos */
                         failedAttempts[idxDataset] = 0u;
 
-                        /* Verificar tope de 4 personas bajo Mutex y tomar snapshot */
+                        /* Actualizar presencia y contador en la misma sección crítica. */
                         App_LockData(&err);
-                        if (g_app.floor_counts[floor] < 4u) {
+                        floor_event_t event = toggleOccupancy(&g_app.inside[idxDataset],
+                                                               &g_app.floor_counts[floor]);
+                        if (event != FLOOR_FULL) {
                             g_app.granted_floor = floor;
-                            g_app.floor_counts[floor]++;
                             memcpy(counts_snapshot, g_app.floor_counts, NUM_FLOORS);
-                        } else {
-                            floor_full = true;
                         }
                         App_UnlockData(&err);
 
-                        if (floor_full) {
+                        if (event == FLOOR_FULL) {
                             ledOn(RED);
                             writeString("PISO LLENO"); 
                             state = APP_STATE_SHOW_MSG;
@@ -441,7 +440,9 @@ static void Task_AccessCtrl(void *p_arg) {
                             writeString("DC TO CHANGE PASS");
 
                             /* Notificar inmediatamente a Task_Display vía Message Queue */
-                            App_SendDisplayMsg(DISP_MSG_FLOOR_UPDATE, floor, counts_snapshot);
+                            App_SendDisplayMsg(event == FLOOR_EXITED ? DISP_MSG_FLOOR_EXIT
+                                                                     : DISP_MSG_FLOOR_UPDATE,
+                                               floor, counts_snapshot);
 
                             state = APP_STATE_DOOR_OPEN;
                         }
@@ -562,6 +563,9 @@ static void Task_Display(void *p_arg) {
             case DISP_MSG_INIT:
             case DISP_MSG_RESET_COUNTS:
                 ledMatrixUpdateFloors((const uint8_t[NUM_FLOORS]){0});
+                break;
+            case DISP_MSG_FLOOR_EXIT:
+                ledMatrixUpdateFloors(p_msg->floor_counts);
                 break;
             case DISP_MSG_FLOOR_UPDATE: {
                 // Copiar el mensaje antes de dormir para no depender del pool circular.

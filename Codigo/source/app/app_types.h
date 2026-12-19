@@ -30,6 +30,7 @@ typedef enum {
 typedef enum {
     DISP_MSG_INIT = 0u,         // Dibujo inicial de la matriz LED (todos los pisos en 0)
     DISP_MSG_FLOOR_UPDATE,      // Incremento de personas en un piso tras acceso exitoso
+    DISP_MSG_FLOOR_EXIT,        // Redibujar sin animación de entrada
     DISP_MSG_ACCESS_DENIED,     // Alerta visual breve en matriz LED (opcional)
     DISP_MSG_RESET_COUNTS       // Reinicio de contadores (modo admin)
 } display_msg_type_t;
@@ -53,6 +54,7 @@ typedef struct {
     /* --- Sección actualizada por Task_AccessCtrl --- */
     app_state_t     state;              // Estado actual del sistema
     uint8_t         granted_floor;      // Último piso habilitado
+    bool            inside[MAX_USERS]; // Presencia por índice de userDataset
     uint8_t         floor_counts[NUM_FLOORS]; // Personas registradas por piso
 } app_t;
 

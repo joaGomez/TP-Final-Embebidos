@@ -1,5 +1,6 @@
 // cc -Isource tests/matrix/test.c source/hal/led_matrix.c -o /tmp/test-matrix && /tmp/test-matrix
 #include <assert.h>
+#include "app/occupancy.h"
 #include <string.h>
 #include "hal/led_matrix.h"
 #include "mcal/ftm_dma.h"
@@ -39,10 +40,10 @@ static void checkArrivals(void) {
         0, 1, 2,  1, 2, 0,  2, 0, 1,  0, 2, 1
     };
     static const unsigned expected[] = {
-        0x140000, 0x0000ff, 0x001400, // verde, azul, rojo
-        0x141400, 0x0014ff, 0x141400, // amarillo, magenta, amarillo
-        0x0000ff, 0x001400, 0x0000ff, // azul, rojo, azul
-        0x1414ff, 0x1414ff, 0x1414ff
+        0x140000, 0x0000c8, 0x001400, // verde, azul, rojo
+        0xb4c800, 0x0014c8, 0x141400, // amarillo, magenta, amarillo
+        0x0000c8, 0x001400, 0x0000c8, // azul, rojo, azul
+        0x141414, 0xc8c8c8, 0xc8c8c8
     };
     uint8_t counts[3] = {0};
     unsigned frame[64] = {[6] = 0x141400, [7] = 0x141400};
@@ -61,6 +62,26 @@ static void checkArrivals(void) {
     }
 }
 
+static void checkExits(void) {
+    bool inside[MAX_USERS] = {false};
+    uint8_t counts[NUM_FLOORS] = {0};
+    assert(toggleOccupancy(&inside[5], &counts[1]) == FLOOR_ENTERED);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(toggleOccupancy(&inside[i], &counts[0]) == FLOOR_ENTERED);
+    assert(toggleOccupancy(&inside[4], &counts[0]) == FLOOR_FULL);
+    assert(!inside[4] && counts[0] == 4);
+    assert(toggleOccupancy(&inside[1], &counts[0]) == FLOOR_EXITED);
+    assert(!inside[1] && counts[0] == 3 && counts[1] == 1);
+    busy = false;
+    ledMatrixUpdateFloors(counts);
+    assert(pixel(0,5) == 0x001400 && !pixel(0,6) && !pixel(1,7));
+    assert(pixel(2,0) == 0x0000c8 && pixel(6,0) == 0x141400);
+    assert(toggleOccupancy(&inside[1], &counts[0]) == FLOOR_ENTERED);
+    assert(counts[0] == 4);
+    assert(toggleOccupancy(&inside[5], &counts[1]) == FLOOR_EXITED);
+    assert(counts[1] == 0 && counts[0] == 4);
+}
+
 int main(void) {
     assert(ledMatrixInit() && !transfers);
     ledMatrixSetPixel(0, 0, (rgb_t){1,2,3});
@@ -71,9 +92,9 @@ int main(void) {
     assert(transfers == 1 && pixel(0,0) == 0x020103);
     // Valores GRB que deben recibir los WS2812B de cada piso.
     const unsigned floor_grb[3][4] = {
-        {0x140000, 0x141400, 0x001400, 0x1414ff},
-        {0x0000ff, 0x141400, 0x0000ff, 0x1414ff},
-        {0x001400, 0x0014ff, 0x0000ff, 0x1414ff}
+        {0x140000, 0x141400, 0x001400, 0x141414},
+        {0x0000c8, 0xb4c800, 0x0000c8, 0xc8c8c8},
+        {0x001400, 0x0014c8, 0x0000c8, 0xc8c8c8}
     };
     unsigned partialFrames = 0;
     for (unsigned n = 0; n < 125; ++n) {
@@ -131,4 +152,5 @@ int main(void) {
         assert(pixel(3, 0) == b);
     }
     checkArrivals();
+    checkExits();
 }

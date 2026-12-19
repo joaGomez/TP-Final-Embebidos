@@ -11,15 +11,14 @@
 #define WS2812_RESET_SLOTS      256u
 #define WS2812_DMA_BUF_LEN      ((MATRIX_LEDS * WS2812_BITS_PER_LED) + WS2812_RESET_SLOTS)
 
-#define MAX_PEOPLE_PER_FLOOR  4u
 
 /* Azul al máximo para compensar su baja intensidad en la matriz. */
-static const rgb_t COLOR_POWER = {20u, 20u, 0u}; // Amarillo en columnas 7 y 8
+static const rgb_t COLOR_POWER = {0u, 20u, 20u}; // Amarillo en columnas 7 y 8
 // Cada fila de la tabla enumera los ocupantes de abajo hacia arriba.
 static const rgb_t FLOOR_COLORS[NUM_FLOORS][MAX_PEOPLE_PER_FLOOR] = {
     [FLOOR_1] = {{0,20,0}, {20,20,0}, {20,0,0}, {20,20,20}},
-    [FLOOR_2] = {{0,0,200}, {200,180,0}, {0,0,200}, {200,200,200}},
-    [FLOOR_3] = {{20,0,0}, {20,0,200}, {0,0,200}, {200,200,200}}
+    [FLOOR_2] = {{0,0,100}, {100,85,0}, {0,0,100}, {100,85,0}},
+    [FLOOR_3] = {{20,0,0}, {20,0,20}, {0,0,20}, {20,20,20}}
 };
 
 /* Buffers estáticos en RAM */

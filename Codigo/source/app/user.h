@@ -8,6 +8,7 @@
 //                Definitions
 
 #define MAX_USERS   10
+#define MAX_PEOPLE_PER_FLOOR 4u
 #define NUM_FLOORS  3u   // Cantidad de pisos/oficinas representados en la matriz LED
 
 #define FLOOR_1     0u
