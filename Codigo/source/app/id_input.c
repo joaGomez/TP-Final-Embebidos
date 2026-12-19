@@ -18,11 +18,21 @@ static IdInputState state = ID_EDIT;
 static void handleIdEdit(char* id, wheel_input_t wheelResult);
 static void handleIdSelectDigit(wheel_input_t wheelResult);
 static void updateDisplay();
+static void renderInput(void) {
+  for (uint8_t i = 0; i < DIGITS; ++i) {
+    bool isCursor = (i == min(DIGITS - 1, input.bufIdx));
+    bool blink = (state == ID_EDIT) && isCursor;
+    writeCharacter(input.display[i], i, blink);
+    bool dot = (state == ID_SELECT_DIGIT) && isCursor;
+    enableDot(i, dot);
+  }
+}
 
 void initIdInput() {
   input = (id_input_t){.buf = "00000000", .bufIdx = 0, .display = "0000"};
   state = ID_EDIT;
   cleanDisplay();
+  renderInput();
 }
 
 IdInputState handleIdInput(char* id, wheel_input_t wheelResult) {
@@ -33,20 +43,13 @@ IdInputState handleIdInput(char* id, wheel_input_t wheelResult) {
     return ID_CONFIRMED;
   }
 
-  for (uint8_t i = 0; i < DIGITS; ++i) {
-    bool isCursor = (i == min(DIGITS - 1, input.bufIdx));
-    bool blink = (state == ID_EDIT) && isCursor;
-    writeCharacter(input.display[i], i, blink);
-    bool dot = (state == ID_SELECT_DIGIT) && isCursor;
-    enableDot(i, dot);
-  }
-
-  if (state == ID_EDIT) {
+  if (state == ID_EDIT || wheelResult == DOUBLECLICK || wheelResult == CLICKHOLD) {
     handleIdEdit(id, wheelResult);
   } else if (state == ID_SELECT_DIGIT) {
     handleIdSelectDigit(wheelResult);
   }
 
+  renderInput();
   return state;
 }
 

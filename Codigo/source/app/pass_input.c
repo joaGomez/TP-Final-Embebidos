@@ -19,6 +19,15 @@ static bool passChange = false;
 static void handlePassEdit(char* pass, wheel_input_t wheelResult, bool* fullPass);
 static void handlePassSelectDigit(wheel_input_t wheelResult);
 static void updateDisplay();
+static void renderInput(void) {
+  for (uint8_t i = 0; i < DIGITS; ++i) {
+    bool isCursor = (i == min(DIGITS - 1, input.bufIdx));
+    bool blink = (state == PASS_EDIT || state == PASS_CHANGE_EDIT) && isCursor;
+    writeCharacter(input.display[i], i, blink);
+    bool dot = (state == PASS_SELECT_DIGIT || state == PASS_CHANGE_SELECT_DIGIT) && isCursor;
+    enableDot(i, dot);
+  }
+}
 
 void initPassInput() {
   input = (pass_input_t){
@@ -31,21 +40,20 @@ void initPassInput() {
   state = PASS_EDIT;
   passChange = false;
   cleanDisplay();
+  renderInput();
 }
 
 PassInputState handlePassInput(char* pass, wheel_input_t wheelResult, bool* fullPass) {
-  for (uint8_t i = 0; i < DIGITS; ++i) {
-    bool isCursor = (i == min(DIGITS - 1, input.bufIdx));
-    bool blink = (state == PASS_EDIT || state == PASS_CHANGE_EDIT) && isCursor;
-    writeCharacter(input.display[i], i, blink);
-    bool dot = (state == PASS_SELECT_DIGIT || state == PASS_CHANGE_SELECT_DIGIT) && isCursor;
-    enableDot(i, dot);
-  }
-
   if (state == PASS_EDIT || state == PASS_CHANGE_EDIT) {
     handlePassEdit(pass, wheelResult, fullPass);
   } else if (state == PASS_SELECT_DIGIT || state == PASS_CHANGE_SELECT_DIGIT) {
-    handlePassSelectDigit(wheelResult);
+    if (wheelResult == DOUBLECLICK || wheelResult == CLICKHOLD) {
+      // Incluir el dígito en edición antes de comprobar la longitud de la clave.
+      if (wheelResult == DOUBLECLICK) handlePassSelectDigit(CLICK);
+      handlePassEdit(pass, wheelResult, fullPass);
+    } else {
+      handlePassSelectDigit(wheelResult);
+    }
   } else if (state == PASS_CONFIRMED) {
     if (wheelResult == DOUBLECLICK) {
       /* Al iniciar cambio de clave, limpiar el buffer para no arrastrar el PIN anterior */
@@ -74,13 +82,14 @@ PassInputState handlePassInput(char* pass, wheel_input_t wheelResult, bool* full
     cleanDisplay();
   }
 
+  renderInput();
   return state;
 }
 
 static void handlePassEdit(char* pass, wheel_input_t wheelResult, bool* fullPass) {
   switch (wheelResult) {
   case RIGHTTURN:
-    input.bufIdx = input.bufLen == PASS_LEN ? PASS_LEN - 1 : clampInc(input.bufIdx, input.bufLen);
+    input.bufIdx = clampInc(input.bufIdx, min(input.bufLen, PASS_LEN - 1));
     state = passChange ? PASS_CHANGE_EDIT : PASS_EDIT;
     updateDisplay();
     break;

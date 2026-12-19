@@ -6,6 +6,7 @@
  */
 
 #include "hardware.h"
+#include "system_MK64F12.h"
 
 static uint32_t __LDM_interruptDisableCount = 0;
 
@@ -38,6 +39,8 @@ void hw_Init (void)
 	while((MCG->S & MCG_S_LOCK0_MASK) == 0x00U);    /* Wait until PLL is locked */
 	MCG->C1 &= ~MCG_C1_CLKS_MASK;
 	while((MCG->S & MCG_S_CLKST_MASK) != 0x0CU);    /* Wait until output of the PLL is selected */
+    /* Micrium calcula SysTick con la frecuencia del núcleo luego de activar el PLL. */
+    SystemCoreClockUpdate();
 }
 
 void hw_EnableInterrupts (void)

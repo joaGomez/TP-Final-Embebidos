@@ -26,8 +26,8 @@ static void dispatchPortIRQ(uint8_t port, PORT_Type *pPortBase)
         }
     }
 
-    /* Seguridad: si quedó algún flag sin limpiar en ese puerto, limpiarlo para no colgar la ISR */
-    if (pPortBase->ISFR != 0u)
+    /* B y D reconocen sus flancos en el callback. No borrar los que llegaron durante la ISR. */
+    if (port != PB && port != PD && pPortBase->ISFR != 0u)
     {
         pPortBase->ISFR = pPortBase->ISFR;
     }

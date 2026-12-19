@@ -48,6 +48,8 @@ TODO: Inicializar los drivers que si fallan salen o prenden un LED
 
 /*******************************************************************************
  * CONSTANT AND MACRO DEFINITIONS USING #DEFINE
+ *****************
+ *****************
  ******************************************************************************/
 #define TASK_INPUTS_PRIO        4u      // Alta: captura tarjeta y encoder sin perder pulsos
 #define TASK_ACCESS_PRIO        5u      // Media: máquina de estados de control de acceso
@@ -84,6 +86,15 @@ static app_t         g_app;
 static OS_MUTEX      AppDataMutex;      // Protege g_app entre Task_Inputs y Task_AccessCtrl
 static OS_SEM        AccessWakeSem;     // Despierta Task_AccessCtrl ante eventos de entrada
 static OS_Q          DisplayQueue;      // Message Queue: Task_AccessCtrl -> Task_Display
+
+/* En Expressions, matrixDiag distingue el acceso de la transmisión física.
+ * DMA terminado no implica que los WS2812B hayan recibido la trama. */
+static volatile struct {
+    uint32_t queued, received, completed, timeouts;
+    OS_ERR queueError, waitError;
+    uint8_t counts[NUM_FLOORS];
+    uint32_t dmaError, remaining;
+} matrixDiag;
 
 static OS_SEM        DmaDoneSem;        // Sincroniza Task_Display con fin de DMA0
 
@@ -134,7 +145,10 @@ static inline void App_UnlockData(OS_ERR *p_err) {
 
 static void App_DmaDoneFromISR(void) {
     OS_ERR err;
+    OSIntEnter();
+    matrixDiag.completed++;
     OSSemPost(&DmaDoneSem, OS_OPT_POST_1, &err);
+    OSIntExit();
 }
 
 /* Publica un mensaje en la Message Queue hacia Task_Display sin bloquearse */
@@ -156,6 +170,8 @@ static void App_SendDisplayMsg(display_msg_type_t type, uint8_t updated_floor, c
             (OS_MSG_SIZE)sizeof(display_msg_t),
             OS_OPT_POST_FIFO,
             &err);
+    matrixDiag.queueError = err;
+    if (err == OS_ERR_NONE) matrixDiag.queued++;
 }
 
 /* Restaura el estado de reposo y el cartel inicial en el display de 7 segmentos */
@@ -178,14 +194,16 @@ static void App_EnterInitialState(char *id_buf, char *pass_buf, bool *full_pass,
     App_UnlockData(&err);
 }
 
-static void App_TimeTickHook(void) {
-  displayTick();
+static void App_NotifyWheelFromISR(void) {
+    OS_ERR err;
+    OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
 }
 
-/*void App_OS_TimeTickHook(void)
-{
+_Static_assert(OS_CFG_TICK_RATE_HZ == 1000u, "El encoder requiere ticks de 1 ms");
+static void App_TimeTickHook(void) {
+    wheelTick();
     displayTick();
-}*/
+}
 
 /* =========================================================================
  * THREAD 1: ADQUISICIÓN Y DECODIFICACIÓN DE ENTRADAS (Prioridad 4)
@@ -200,18 +218,13 @@ static void Task_Inputs(void *p_arg) {
     OS_CPU_SysTickInitFreq(SystemCoreClock);
 
     while (DEF_ON) {
-        /* 1. Duerme hasta que una ISR llame a App_NotifyInputFromISR()
-         *    o venza la ventana de doble clic si hay un 1er clic pendiente */
-        OS_TICK wait_ticks = (OS_TICK)wheelGetPendingTimeoutMs();
-        OSTaskSemPend(wait_ticks, OS_OPT_PEND_BLOCKING, &ts, &err);
-
-        if ((err == OS_ERR_NONE) || (err == OS_ERR_TIMEOUT)) {
-
+        OSTaskSemPend(0u, OS_OPT_PEND_BLOCKING, &ts, &err);
+        if (err == OS_ERR_NONE) {
             /* -------------------------------------------------------------
              * LECTOR DE TARJETA MAGNÉTICA
              * ------------------------------------------------------------- */
             if (cardAvailable()) {
-                char     card_str[8];
+                char     card_str[ID_LEN];
                 uint32_t id_num;
 
                 /* Decodificación pesada (paridad + LRC) fuera del Mutex */
@@ -221,7 +234,7 @@ static void Task_Inputs(void *p_arg) {
                 /* Sección crítica ultracorta: volcar en g_app bajo Mutex */
                 App_LockData(&err);
                 if (id_num != 0u) {
-                    g_app.card_id         = id_num;
+                    memcpy(g_app.card_id, card_str, ID_LEN);
                     g_app.card_read_error = false;
                 } else {
                     /* calculateIdNumber() devuelve 0 si falló paridad/LRC o caracter inválido */
@@ -234,31 +247,6 @@ static void Task_Inputs(void *p_arg) {
                 OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
             }
 
-            /* -------------------------------------------------------------
-             * ENCODER ROTATIVO
-             * ------------------------------------------------------------- */
-            if (wheelAvailable()) {
-                wheel_input_t evt = readWheel();
-
-                if (evt != IDLE) {
-                    App_LockData(&err);
-                    g_app.wheel_evt      = evt;
-                    g_app.new_wheel_flag = true;
-                    App_UnlockData(&err);
-
-                    /* Despertar a Task_AccessCtrl para procesar este gesto */
-                    OSSemPost(&AccessWakeSem, OS_OPT_POST_1, &err);
-                }
-
-                /* Si todavía quedan más eventos en evtQueue, ceder 1 tick para que
-                * Task_AccessCtrl (Prio 5) consuma el actual antes de sacar el siguiente */
-                if (wheelAvailable()) {
-                    OSTimeDly(1u, OS_OPT_TIME_DLY, &err);
-                    if (TaskInputsTCB.SemCtr == 0u) {
-                        OSTaskSemPost(&TaskInputsTCB, OS_OPT_POST_NONE, &err);
-                    }
-                }
-            }
         }
     }
 }
@@ -283,13 +271,13 @@ static void Task_AccessCtrl(void *p_arg) {
 
     /* Copias locales de entradas extraídas bajo Mutex */
     bool          has_new_card;
-    uint32_t      local_card_id;
     bool          local_card_err;
-    bool          has_new_wheel;
     wheel_input_t local_wheel_evt;
 
     (void)p_arg;
 
+    /* OSQPost requiere que el kernel ya esté en ejecución. */
+    App_SendDisplayMsg(DISP_MSG_INIT, 0u, NULL);
     /* Inicializar estado visual de arranque */
     App_EnterInitialState(id, pass, &fullPass, &idxDataset);
 
@@ -315,7 +303,7 @@ static void Task_AccessCtrl(void *p_arg) {
                 break;
         }
 
-        /* 2. Dormir hasta recibir entrada desde Task_Inputs o vencer timeout */
+        /* 2. Dormir hasta recibir tarjeta o gesto del encoder o vencer timeout */
         OSSemPend(&AccessWakeSem, timeout, OS_OPT_PEND_BLOCKING, &ts, &err);
 
         /* 3. Caso Timeout: cerrar puerta, terminar mensaje o cancelar por inactividad */
@@ -332,14 +320,13 @@ static void Task_AccessCtrl(void *p_arg) {
         /* 4. Extraer y limpiar eventos pendientes de g_app bajo Mutex */
         App_LockData(&err);
         has_new_card         = g_app.new_card_flag;
-        local_card_id        = g_app.card_id;
         local_card_err       = g_app.card_read_error;
+        if (has_new_card && !local_card_err &&
+            (state == APP_STATE_INITIAL || state == APP_STATE_INPUT_ID)) {
+            memcpy(id, g_app.card_id, ID_LEN);
+        }
         g_app.new_card_flag  = false;
 
-        has_new_wheel        = g_app.new_wheel_flag;
-        local_wheel_evt      = g_app.wheel_evt;
-        g_app.new_wheel_flag = false;
-        g_app.wheel_evt      = IDLE;
         App_UnlockData(&err);
 
         /* 5. Atajo de Tarjeta Magnética (válido en INITIAL o mientras escribe ID) */
@@ -350,11 +337,6 @@ static void Task_AccessCtrl(void *p_arg) {
                 writeString("CARD ERROR");
                 state = APP_STATE_SHOW_MSG;
             } else {
-                /* Formatear uint32_t a 8 caracteres ASCII sin '\0' final para searchId() */
-                char card_ascii[9];
-                //snprintf(card_ascii, sizeof(card_ascii), "%08lu", (unsigned long)local_card_id);
-                //memcpy(id, card_ascii, ID_LEN);
-
                 if (searchId(id, &idxDataset)) {
                     if (userBlocked[idxDataset]) {
                         ledOn(RED);
@@ -378,7 +360,8 @@ static void Task_AccessCtrl(void *p_arg) {
         }
 
         /* 6. Procesamiento de gestos del Encoder según el estado de la FSM */
-        if (!has_new_wheel || (local_wheel_evt == IDLE)) {
+        local_wheel_evt = readWheel();
+        if (local_wheel_evt == IDLE) {
             continue;
         }
 
@@ -550,29 +533,34 @@ static void Task_Display(void *p_arg) {
                                          &ts,
                                          &err);
 
-        if ((err == OS_ERR_NONE) && (p_msg != NULL)) {
-            /* Esperar sin polling a que termine el frame DMA anterior (timeout 50 ms) */
-            OSSemPend(&DmaDoneSem, 50u, OS_OPT_PEND_BLOCKING, &ts, &err);
+        if (err != OS_ERR_NONE || !p_msg || msg_size != sizeof(*p_msg)) continue;
 
-            if ((err == OS_ERR_NONE) || (err == OS_ERR_TIMEOUT)) {
-                switch (p_msg->type) {
-                    case DISP_MSG_INIT:
-                    case DISP_MSG_RESET_COUNTS:
-                        ledMatrixClear();
-                        ledMatrixShow();
-                        break;
+        matrixDiag.received++;
+        for (unsigned i = 0; i < NUM_FLOORS; ++i) {
+            matrixDiag.counts[i] = p_msg->floor_counts[i];
+        }
+        switch (p_msg->type) {
+            case DISP_MSG_INIT:
+            case DISP_MSG_RESET_COUNTS:
+                ledMatrixUpdateFloors((const uint8_t[NUM_FLOORS]){0}, -1);
+                break;
+            case DISP_MSG_FLOOR_UPDATE:
+                ledMatrixUpdateFloors(p_msg->floor_counts, p_msg->updated_floor);
+                break;
+            default:
+                continue;
+        }
 
-                    case DISP_MSG_FLOOR_UPDATE:
-                        ledMatrixUpdateFloors(p_msg->floor_counts, p_msg->updated_floor);
-                        break;
-
-                    case DISP_MSG_ACCESS_DENIED:
-                    default:
-                        /* No se lanzó transferencia DMA, devolver el semáforo */
-                        OSSemPost(&DmaDoneSem, OS_OPT_POST_1, &err);
-                        break;
-                }
-            }
+        /* Una señal por trama. Solo esta tarea espera al DMA. */
+        OSSemPend(&DmaDoneSem, 50u, OS_OPT_PEND_BLOCKING, &ts, &err);
+        matrixDiag.waitError = err;
+        if (err == OS_ERR_TIMEOUT) matrixDiag.timeouts++;
+        if (err != OS_ERR_NONE && ledMatrixIsBusy()) {
+            /* Capturar el estado antes de que la reinicialización lo borre. */
+            matrixDiag.dmaError = DMA0->ES;
+            matrixDiag.remaining = DMA0->TCD[0].CITER_ELINKNO;
+            ledOn(RED);
+            ledMatrixInit();
         }
     }
 }
@@ -601,7 +589,7 @@ void App_Init(void) {
     /* 3. Crear Mutex, Semáforo y Message Queue del kernel */
     OSMutexCreate(&AppDataMutex, "App Data Mutex", &err);
     OSSemCreate(&AccessWakeSem, "Access Wake Sem", 0u, &err);
-    OSSemCreate(&DmaDoneSem, "DMA Done Sem", 1u, &err);
+    OSSemCreate(&DmaDoneSem, "DMA Done Sem", 0u, &err);
     OSQCreate(&DisplayQueue, "Display Msg Queue", DISPLAY_Q_SIZE, &err);
 
     /* 4. Crear los 3 Threads */
@@ -645,7 +633,7 @@ void App_Init(void) {
     if (!cardInit(App_NotifyInputFromISR, App_GetTicks)) {
         ledOn(RED);
     }
-    if (!wheelInit(App_NotifyInputFromISR, App_GetTicks)) {
+    if (!wheelInit(App_NotifyWheelFromISR)) {
         ledOn(RED);
     }
 
@@ -653,6 +641,4 @@ void App_Init(void) {
     
     ftmDma_RegisterDoneCallback(App_DmaDoneFromISR);
 
-    /* 6. Enviar dibujo inicial (contadores en 0) a Task_Display */
-    App_SendDisplayMsg(DISP_MSG_INIT, 0u, g_app.floor_counts);
 }

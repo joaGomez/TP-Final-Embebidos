@@ -16,7 +16,7 @@ static const pin_t segmentPins[] = {
 };
 
 #define DISPLAY_UPDATE_RATE 2
-#define DISPLAY_SLIDE_AND_BLINK_RATE 2000
+#define DISPLAY_SLIDE_RATE 2000
 
 static uint8_t digits[DIGITS] = {0};
 static uint8_t displayString[MAX_STR_LEN + STR_PADDING] = {0};
@@ -24,11 +24,11 @@ static uint8_t displayStringLen = 0;
 static uint8_t dutyPercentage = 100;
 
 static bool digitBlink[DIGITS] = {0};
-static uint8_t blinkBuf[DIGITS] = {0};
+static bool blinkVisible = true;
 
 static void updateDisplay();
 static void driveDigit(uint8_t segments, uint8_t digit);
-static void updateSlideAndBlink();
+static void updateSlide();
 
 static void initOutput(pin_t pin) {
   gpioInit(pin);
@@ -44,15 +44,20 @@ void initDisplay(void) {
 
 void displayTick(void) {
   static uint16_t updateCnt = 0;
+  static uint16_t blinkCnt = 0;
+  if (++blinkCnt >= 400u) {
+    blinkCnt = 0;
+    blinkVisible = !blinkVisible;
+  }
   static uint16_t slideCnt  = 0;
 
   if (++updateCnt >= DISPLAY_UPDATE_RATE) {
     updateCnt = 0;
     updateDisplay();
   }
-  if (++slideCnt >= DISPLAY_SLIDE_AND_BLINK_RATE) {
+  if (++slideCnt >= DISPLAY_SLIDE_RATE) {
     slideCnt = 0;
-    updateSlideAndBlink();
+    updateSlide();
   }
 }
 
@@ -95,8 +100,10 @@ static uint8_t char2segments[] = {
 };
 
 bool writeCharacter(char character, uint8_t digit, bool blink) {
+  if (digit >= DIGITS) return false;
+  if (blink && !digitBlink[digit]) blinkVisible = true;
   digitBlink[digit] = blink;
-  return writeSegments(char2segments[character], digit);
+  return writeSegments(char2segments[(uint8_t)character], digit);
 }
 
 // Writes number ands slides number if needed
@@ -112,6 +119,7 @@ void writeString(const char* string) {
   }
 
   for (uint8_t j = 0; j < DIGITS; ++j) {
+    digitBlink[j] = false;
     digits[j] = displayString[j];
   }
 }
@@ -132,13 +140,15 @@ static void updateDisplay() {
 
   uint8_t xsegments = 0;
   if (digitBlink[currentDigit]) {
-    xsegments = digits[currentDigit] & blinkBuf[currentDigit];
+    xsegments = blinkVisible ? digits[currentDigit] : 0;
   } else {
     xsegments = digits[currentDigit];
   }
-  uint8_t segments = -(duty[currentDigit] < dutyPercentage) & xsegments;
+  // Acumular el porcentaje para que cada paso de 5 % tenga efecto.
+  duty[currentDigit] += dutyPercentage;
+  uint8_t segments = duty[currentDigit] >= 100u ? xsegments : 0;
   driveDigit(segments, currentDigit);
-  duty[currentDigit] = (duty[currentDigit] + 10) % 100;
+  if (duty[currentDigit] >= 100u) duty[currentDigit] -= 100u;
   currentDigit = (currentDigit + 1) % DIGITS; // cicleo por los digitos
 }
 
@@ -152,18 +162,11 @@ static void driveDigit(uint8_t segments, uint8_t digit) {
   }
 }
 
-static void updateSlideAndBlink() {
+static void updateSlide() {
   static uint8_t slideIdx = 0;
 
-  if (displayStringLen == 0) {
-    for (int i = 0; i < DIGITS; ++i) {
-      if (digitBlink[i] && !blinkBuf[i]) {
-        blinkBuf[i] = digits[i];
-      } else if (digitBlink[i] && blinkBuf[i]) {
-        blinkBuf[i] = 0;
-      }
-    }
-  } else if (displayStringLen <= DIGITS) {
+  if (displayStringLen == 0) return;
+  if (displayStringLen <= DIGITS) {
     for (uint8_t i = 0; i < displayStringLen; ++i) {
       digits[i] = displayString[i];
     }

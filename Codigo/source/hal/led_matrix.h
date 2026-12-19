@@ -16,7 +16,7 @@ typedef struct {
 } rgb_t;
 
 /**
- * @brief Inicializa el periférico FTM + eDMA y limpia la matriz (todos los LEDs apagados).
+ * @brief Inicializa el periférico FTM + eDMA y limpia el buffer. El primer envío corresponde a DISP_MSG_INIT.
  * @return true si se inicializó correctamente, false en caso de error.
  */
 bool ledMatrixInit(void);

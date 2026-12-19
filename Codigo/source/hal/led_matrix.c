@@ -2,31 +2,19 @@
 #include "mcal/ftm_dma.h"
 #include <string.h>
 
-/* =========================================================================
- * TODO: VERIFICAR CLOCK DE FTM0 Y AJUSTAR SI CAMBIA LA CONFIGURACIÓN DE RELOJ
- *   En MK64F, FTM0 con CLKS(1) usa el System/Bus Clock:
- *     - Si Core = 100 MHz -> Bus/FTM = 50 MHz (MOD = 61, T0H = 18, T1H = 40)
- *     - Si Core = 120 MHz -> Bus/FTM = 60 MHz (MOD = 74, T0H = 21, T1H = 48)
- *
- *   Fórmulas para 800 kHz (T = 1.25 us):
- *     MOD = (FTM_CLK_HZ / 800000) - 1
- *     T0H = FTM_CLK_HZ * 0.35 us
- *     T1H = FTM_CLK_HZ * 0.80 us
- * ========================================================================= */
-#define FTM_CLK_HZ              50000000u   // Cambiar a 60000000u si BusClock = 60 MHz
-
+/* Bus de 50 MHz: 62 cuentas = 1,24 us por bit. El margen al final
+ * mantiene DIN bajo más de 300 us aun con la carga diferida de C0V. */
+#define WS2812_PWM_MOD          61u
+#define WS2812_T0H              20u
+#define WS2812_T1H              40u
 #define WS2812_BITS_PER_LED     24u
-#define WS2812_RESET_SLOTS      50u         // 50 * 1.25 us = 62.5 us (> 50 us reset)
+#define WS2812_RESET_SLOTS      256u
 #define WS2812_DMA_BUF_LEN      ((MATRIX_LEDS * WS2812_BITS_PER_LED) + WS2812_RESET_SLOTS)
-
-#define WS2812_PWM_MOD          ((FTM_CLK_HZ / 800000u) - 1u)
-#define WS2812_T0H              ((uint16_t)((FTM_CLK_HZ / 1000000u) * 35u / 100u)) // ~0.35 us
-#define WS2812_T1H              ((uint16_t)((FTM_CLK_HZ / 1000000u) * 80u / 100u)) // ~0.80 us
 
 #define MAX_PEOPLE_PER_FLOOR  4u
 
 /* Brillo moderado para no saturar corriente USB/fuente */
-static const rgb_t COLOR_OFF     = {0u,  0u,  0u};
+static const rgb_t COLOR_POWER = {0u, 0u, 20u}; // Indicadores azules de encendido
 static const rgb_t COLOR_FLOOR_1 = {0u,  20u, 0u};   // Verde
 static const rgb_t COLOR_FLOOR_2 = {0u,  12u, 24u};  // Cian/Azul
 static const rgb_t COLOR_FLOOR_3 = {24u, 10u, 0u};   // Ámbar/Naranja
@@ -34,7 +22,7 @@ static const rgb_t COLOR_HIGHLIGHT = {30u, 30u, 30u}; // Destello suave en el ú
 
 /* Buffers estáticos en RAM */
 static rgb_t    s_framebuffer[MATRIX_LEDS];
-static uint16_t s_dma_pwm_buf[WS2812_DMA_BUF_LEN];
+static uint32_t s_dma_pwm_buf[WS2812_DMA_BUF_LEN];
 
 /* Mapeo (x, y) -> índice lineal en matriz 8x8 zig-zag (serpentina) */
 static uint8_t xy_to_index(uint8_t x, uint8_t y) {
@@ -67,15 +55,8 @@ static void encode_framebuffer_to_pwm(void) {
 }
 
 bool ledMatrixInit(void) {
-    memset(s_framebuffer, 0, sizeof(s_framebuffer));
-    memset(s_dma_pwm_buf, 0, sizeof(s_dma_pwm_buf));
-
-    if (!ftmDma_Init(WS2812_PWM_MOD)) {
-        return false;
-    }
-
-    ledMatrixShow();
-    return true;
+    ledMatrixClear();
+    return ftmDma_Init(WS2812_PWM_MOD);
 }
 
 void ledMatrixClear(void) {
@@ -97,7 +78,9 @@ void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], int8_t update
         COLOR_FLOOR_3
     };
 
-    memset(s_framebuffer, 0, sizeof(s_framebuffer));
+    ledMatrixClear();
+    ledMatrixSetPixel(6u, 0u, COLOR_POWER);
+    ledMatrixSetPixel(7u, 0u, COLOR_POWER);
 
     for (uint8_t floor = 0u; floor < NUM_FLOORS; floor++) {
         uint8_t count = floor_counts[floor];
@@ -125,14 +108,11 @@ void ledMatrixUpdateFloors(const uint8_t floor_counts[NUM_FLOORS], int8_t update
         }
     }
 
-    encode_framebuffer_to_pwm();
-    ftmDma_StartTransfer(s_dma_pwm_buf, WS2812_DMA_BUF_LEN);
+    ledMatrixShow();
 }
 
 void ledMatrixShow(void) {
-    //if (ftmDma_IsBusy()) {        /* Dejar comentado si sincronizamos desde task_Display */
-    //    return;
-    //}
+    if (ftmDma_IsBusy()) return;
     encode_framebuffer_to_pwm();
     ftmDma_StartTransfer(s_dma_pwm_buf, WS2812_DMA_BUF_LEN);
 }

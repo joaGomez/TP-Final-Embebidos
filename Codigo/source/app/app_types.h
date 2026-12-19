@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include "hal/wheel.h"
 #include "app/user.h"
+#include "app/id_input.h"
 
 /* =========================================================================
  * 1. ESTADOS DE LA MÁQUINA DE CONTROL DE ACCESO
@@ -46,11 +47,8 @@ typedef struct {
 typedef struct {
     /* --- Sección actualizada por Task_Inputs --- */
     bool            new_card_flag;      // true cuando hay un ID nuevo sin procesar
-    uint32_t        card_id;            // Último ID leído de la tarjeta
+    char            card_id[ID_LEN];    // Dígitos ASCII sin terminador
     bool            card_read_error;    // true si falló paridad/LRC
-
-    bool            new_wheel_flag;     // true cuando hay un gesto nuevo del encoder
-    wheel_input_t   wheel_evt;          // RIGHTTURN, LEFTTURN, CLICK, DOUBLECLICK, CLICKHOLD
 
     /* --- Sección actualizada por Task_AccessCtrl --- */
     app_state_t     state;              // Estado actual del sistema

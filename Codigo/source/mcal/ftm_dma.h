@@ -12,11 +12,11 @@
 bool ftmDma_Init(uint16_t mod_val);
 
 /**
- * @brief Lanza una transferencia eDMA de 16 bits desde RAM hacia FTM0->CONTROLS[0].CnV.
- * @param src_buf Puntero al buffer de duty cycles (uint16_t).
+ * @brief Lanza una transferencia eDMA de 32 bits desde RAM hacia FTM0->CONTROLS[0].CnV.
+ * @param src_buf Puntero al buffer de duty cycles (uint32_t).
  * @param length  Cantidad de elementos a transferir.
  */
-void ftmDma_StartTransfer(const uint16_t *src_buf, uint32_t length);
+void ftmDma_StartTransfer(const uint32_t *src_buf, uint32_t length);
 
 /**
  * @brief Indica si hay una transferencia DMA en curso.
