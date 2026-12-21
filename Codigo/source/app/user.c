@@ -11,7 +11,7 @@ user_t userDataset[MAX_USERS] = {
     {.id = "60612683", .password = "80085", .floor = FLOOR_2, .adminPermit = false, .fullPass = true},
     {.id = "10000000", .password = "1111",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
     {.id = "11000000", .password = "1111",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
-	{.id = "67000000", .password = "6767",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
+	  {.id = "67000000", .password = "6767",  .floor = FLOOR_2, .adminPermit = false, .fullPass = false},
 
     /* --- PISO 3 (FLOOR_3 = 2u) --- */
     {.id = "20000000", .password = "2222",  .floor = FLOOR_3, .adminPermit = false, .fullPass = false},
@@ -72,7 +72,7 @@ bool checkPass(int8_t* idx, char pass[5], bool checkFull) {
 
   int8_t maxchars = user->fullPass ? 5 : 4;
 
-  // 3. ComparaciÃ³n manual byte a byte
+  // Comparación manual byte a byte
   for (int j = 0; j < maxchars; j++) {
     if (user->password[j] != pass[j]) {
       return false;

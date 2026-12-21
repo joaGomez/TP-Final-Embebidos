@@ -27,30 +27,3 @@ int main(void) {
     while (DEF_ON) { }
     return 0;
 }
-
-
-/*
-#include "hardware.h"
-#include "hal/display.h"
-#include <stdint.h>
-
-static void delay_ms(volatile uint32_t ms) {
-    // Delay bloqueante simple aproximado para 100 MHz
-    while (ms--) {
-        for (volatile uint32_t i = 0; i < 10000u; i++) {
-            __NOP();
-        }
-    }
-}
-
-int main(void) {
-    hw_Init();
-    initDisplay();
-
-    writeString("1.2.3.4.");
-
-    while (1) {
-        displayTick();
-        delay_ms(1);
-    }
-}*/

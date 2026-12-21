@@ -248,7 +248,6 @@ static void processIdData(void)
         }
         i++;
     }
-    //ledToggle(BLUE);
 
     // Corroborar Paridad Vertical (LRC) 
 
@@ -284,7 +283,7 @@ static void processIdData(void)
     }
 }
 
-// calcula el char para los chunks de 5 bits por caracter leídos
+// Calcula el char para los chunks de 5 bits por caracter leídos
 static uint8_t get_char_from_bits(uint8_t r) {
     uint8_t val = 0;
 

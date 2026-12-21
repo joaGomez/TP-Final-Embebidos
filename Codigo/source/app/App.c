@@ -26,24 +26,10 @@
 #include "hal/display.h"
 #include "hal/leds.h"
 #include "hal/led_matrix.h"
-#include "hal/system.h"
 #include "hal/wheel.h"
 
 
 // #define DEBUG
-
-/* TODO LIST 
-
-TODO: Debe haber al menos 9 tarjetas pregrabadas:
-● Tarjetas 1, 2 y 3: Usuarios del piso 1.
-● Tarjetas 4, 5 y 6: Usuarios del piso 2.
-● Tarjetas 7, 8 y 9: Usuarios del piso 3.
-
-TODO: Inicializar los drivers que si fallan salen o prenden un LED
-
-
-
-*/
 
 
 
@@ -283,7 +269,7 @@ static void Task_AccessCtrl(void *p_arg) {
     App_EnterInitialState(id, pass, &fullPass, &idxDataset);
 
     while (DEF_ON) {
-        /* 1. Determinar timeout dinámico según el estado actual */
+        /* Determinar timeout dinámico según el estado actual */
         OS_TICK timeout;
         switch (state) {
             case APP_STATE_INITIAL:
@@ -304,10 +290,10 @@ static void Task_AccessCtrl(void *p_arg) {
                 break;
         }
 
-        /* 2. Dormir hasta recibir tarjeta o gesto del encoder o vencer timeout */
+        /* Dormir hasta recibir tarjeta o gesto del encoder o vencer timeout */
         OSSemPend(&AccessWakeSem, timeout, OS_OPT_PEND_BLOCKING, &ts, &err);
 
-        /* 3. Caso Timeout: cerrar puerta, terminar mensaje o cancelar por inactividad */
+        /* Caso Timeout: cerrar puerta, terminar mensaje o cancelar por inactividad */
         if (err == OS_ERR_TIMEOUT) {
             state = APP_STATE_INITIAL;
             App_EnterInitialState(id, pass, &fullPass, &idxDataset);
@@ -318,7 +304,7 @@ static void Task_AccessCtrl(void *p_arg) {
             continue;
         }
 
-        /* 4. Extraer y limpiar eventos pendientes de g_app bajo Mutex */
+        /* Extraer y limpiar eventos pendientes de g_app bajo Mutex */
         App_LockData(&err);
         has_new_card         = g_app.new_card_flag;
         local_card_err       = g_app.card_read_error;
@@ -330,7 +316,7 @@ static void Task_AccessCtrl(void *p_arg) {
 
         App_UnlockData(&err);
 
-        /* 5. Atajo de Tarjeta Magnética (válido en INITIAL o mientras escribe ID) */
+        /* Atajo de Tarjeta Magnética (válido en INITIAL o mientras escribe ID) */
         if (has_new_card && ((state == APP_STATE_INITIAL) || (state == APP_STATE_INPUT_ID))) {
             ledOff(BLUE);
             if (local_card_err) {
@@ -360,7 +346,7 @@ static void Task_AccessCtrl(void *p_arg) {
             continue;
         }
 
-        /* 6. Procesamiento de gestos del Encoder según el estado de la FSM */
+        /* Procesamiento de gestos del Encoder según el estado de la FSM */
         local_wheel_evt = readWheel();
         if (local_wheel_evt == IDLE) {
             continue;
@@ -596,7 +582,7 @@ static void Task_Display(void *p_arg) {
 void App_Init(void) {
     OS_ERR err;
 
-    /* 1. Inicializar hardware base y periféricos del TP1 */
+    /* Inicializar hardware base y periféricos*/
     initDisplay();
     if (ledsInit(WHITE)) {
         ledOff(WHITE);
@@ -607,17 +593,17 @@ void App_Init(void) {
     }
 #endif
 
-    /* 2. Inicializar estado global en valores por defecto */
+    /* Inicializar estado global en valores por defecto */
     memset(&g_app, 0, sizeof(g_app));
     g_app.state = APP_STATE_INITIAL;
 
-    /* 3. Crear Mutex, Semáforo y Message Queue del kernel */
+    /* Crear Mutex, Semáforo y Message Queue del kernel */
     OSMutexCreate(&AppDataMutex, "App Data Mutex", &err);
     OSSemCreate(&AccessWakeSem, "Access Wake Sem", 0u, &err);
     OSSemCreate(&DmaDoneSem, "DMA Done Sem", 0u, &err);
     OSQCreate(&DisplayQueue, "Display Msg Queue", DISPLAY_Q_SIZE, &err);
 
-    /* 4. Crear los 3 Threads */
+    /* Crear los 3 Threads */
     OSTaskCreate(&TaskInputsTCB,
                  "Inputs Task",
                  Task_Inputs,
@@ -654,7 +640,7 @@ void App_Init(void) {
                  (OS_OPT_TASK_STK_CHK | OS_OPT_TASK_STK_CLR),
                  &err);
 
-    /* 5. Inicializar drivers con interrupciones y callbacks RTOS */
+    /* Inicializar drivers con interrupciones y callbacks RTOS */
     if (!cardInit(App_NotifyInputFromISR, App_GetTicks)) {
         ledOn(RED);
     }

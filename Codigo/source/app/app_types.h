@@ -22,10 +22,6 @@ typedef enum {
 
 /* =========================================================================
  * 2. MENSAJES DE VISUALIZACIÓN (Task_AccessCtrl -> Task_Display)
-    
-    La consigna pide "El thread principal deberá comunicarse con el de
-    visualización usando Message Queue u otro mecanismo de sincronización." 
-
  * ========================================================================= */
 typedef enum {
     DISP_MSG_INIT = 0u,         // Dibujo inicial de la matriz LED (todos los pisos en 0)
